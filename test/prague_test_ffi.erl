@@ -83,14 +83,28 @@ delete_records(Port, Topic, Partition, Offset) ->
     end).
 
 produce(Port, Topic, Partition, Messages, Codec) ->
+    produce(Port, Topic, Partition, Messages, Codec, 50).
+
+produce(Port, Topic, Partition, Messages, Codec, Tries) ->
+    case try_produce(Port, Topic, Partition, Messages, Codec) of
+        {ok, Offset} ->
+            Offset;
+        {error, not_leader_for_partition} when Tries > 0 ->
+            timer:sleep(200),
+            produce(Port, Topic, Partition, Messages, Codec, Tries - 1)
+    end.
+
+try_produce(Port, Topic, Partition, Messages, Codec) ->
     as_admin(Port, fun(C) ->
         Batch = [#{key => K, value => V, headers => H} || {K, H, V} <- Messages],
         Encoded = encode(Batch, Codec),
         Request = kpro_req_lib:produce(7, Topic, Partition, Encoded, #{}),
         [Answered] = kpro:find(responses, ask(C, Request)),
         [One] = kpro:find(partition_responses, Answered),
-        no_error = kpro:find(error_code, One),
-        kpro:find(base_offset, One)
+        case kpro:find(error_code, One) of
+            no_error -> {ok, kpro:find(base_offset, One)};
+            Code -> {error, Code}
+        end
     end).
 
 encode(Batch, plain) ->
