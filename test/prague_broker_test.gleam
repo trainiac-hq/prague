@@ -177,7 +177,7 @@ pub fn what_is_not_done_comes_again_test() {
   prague.done(first.name, zero)
   prague.done(first.name, two)
   assert prague.stop(first.name) == prague.Left(unfinished: 2)
-  assert broker.next(first, "Revoked") == prague.Revoked(unfinished: 2)
+  assert broker.next(first, "Released") == prague.Released(unfinished: 2)
   prague.done(first.name, one)
   prague.done(first.name, three)
   assert broker.stop_tree(root) == "shutdown"
@@ -214,6 +214,46 @@ pub fn stopping_waits_for_what_is_in_hand_test() {
   assert broker.stop_tree(root) == "shutdown"
 }
 
+pub fn messages_in_a_handler_that_hangs_come_again_test() {
+  use broker <- broker.with_broker
+  let topic = broker.topic(broker, 1)
+  let group = broker.group(broker)
+  assert broker.write(broker, topic, 0, numbered("a", 4)) == 0
+  let inbox = broker.inbox()
+  let consumer =
+    broker.handling(broker, inbox, group, [topic], fn(message) {
+      process.send(inbox.messages, message)
+      case message.offset == 3 {
+        True -> process.sleep_forever()
+        False -> Nil
+      }
+      prague.Later
+    })
+  let root = broker.start(consumer)
+  assert list.length(broker.messages(inbox, 4)) == 4
+  assert prague.stop(inbox.name) == prague.Left(unfinished: 4)
+  assert broker.next(inbox, "Released") == prague.Released(unfinished: 4)
+  assert broker.stop_tree(root) == "shutdown"
+}
+
+pub fn losing_the_group_is_news_test() {
+  use broker <- broker.with_broker
+  let topic = broker.topic(broker, 1)
+  let group = broker.group(broker)
+  assert broker.write(broker, topic, 0, numbered("a", 4)) == 0
+  let inbox = broker.inbox()
+  let root = broker.start(patient(broker, inbox, group, topic))
+  assert list.length(broker.messages(inbox, 4)) == 4
+  kill_coordinator(inbox.name)
+  assert broker.next(inbox, "Released") == prague.Released(unfinished: 4)
+  assert broker.next(inbox, "Disconnected")
+    == prague.Disconnected(prague.Lost("killed"), retry_in_ms: 100)
+  let again = broker.messages(inbox, 4)
+  assert list.map(again, broker.body) == numbered("a", 4)
+  list.each(again, prague.done(inbox.name, _))
+  assert broker.stop_tree(root) == "shutdown"
+}
+
 pub fn a_supervisor_that_stops_leaves_the_group_test() {
   use broker <- broker.with_broker
   let topic = broker.topic(broker, 1)
@@ -228,7 +268,7 @@ pub fn a_supervisor_that_stops_leaves_the_group_test() {
     list.each(read, prague.done(inbox.name, _))
   })
   assert broker.stop_tree(root) == "shutdown"
-  assert broker.next(inbox, "Revoked") == prague.Revoked(unfinished: 0)
+  assert broker.next(inbox, "Released") == prague.Released(unfinished: 0)
   assert broker.places(broker, group, topic, [#(0, 3)]) == [#(0, 3)]
   let next = broker.inbox()
   let before = broker.now_ms()
@@ -276,12 +316,19 @@ pub fn a_handler_that_crashes_is_handed_the_message_again_test() {
 
 pub fn reading_waits_for_the_handler_test() {
   use broker <- broker.with_broker
+  let large = string.repeat("x", 300_000)
+  reading_waits(broker, fn(topic) { broker.write(broker, topic, 0, [large]) })
+  reading_waits(broker, fn(topic) {
+    let message = #(<<>>, [#("large", <<large:utf8>>)], <<>>)
+    broker.write_with(broker, topic, 0, [message], broker.Plain)
+  })
+}
+
+fn reading_waits(broker: Broker, write: fn(String) -> Int) -> Nil {
   let topic = broker.topic(broker, 1)
   let group = broker.group(broker)
-  let large = string.repeat("x", 300_000)
-  list.each(numbered("", 14), fn(number) {
-    assert broker.write(broker, topic, 0, [number <> large]) >= 0
-  })
+  let offsets = list.map(list.repeat(topic, 14), write)
+  assert list.last(offsets) == Ok(13)
   let inbox = broker.inbox()
   let consumer =
     patient(broker, inbox, group, topic)
@@ -296,30 +343,6 @@ pub fn reading_waits_for_the_handler_test() {
   assert list.length(rest) == 14 - list.length(some)
   assert broker.places(broker, group, topic, [#(0, 14)]) == [#(0, 14)]
   assert broker.stop_tree(root) == "shutdown"
-}
-
-fn as_(
-  broker: Broker,
-  inbox: Inbox,
-  username: String,
-  password: String,
-  group: String,
-  topic: String,
-) -> prague.Consumer {
-  prague.consumer(
-    name: inbox.name,
-    servers: [Server("localhost", broker.port)],
-    login: prague.Plain(username:, password:),
-    group:,
-    topics: [topic],
-    on_message: fn(message) {
-      process.send(inbox.messages, message)
-      prague.Done
-    },
-    on_event: process.send(inbox.events, _),
-  )
-  |> prague.security(prague.Unencrypted)
-  |> prague.reconnect(first_ms: 100, longest_ms: 300)
 }
 
 fn refused_with(inbox: Inbox, consumer: prague.Consumer) -> prague.Problem {
@@ -339,7 +362,8 @@ pub fn a_wrong_password_is_news_test() {
   let topic = broker.topic(broker, 1)
   let group = broker.group(broker)
   let inbox = broker.inbox()
-  let consumer = as_(broker, inbox, "reader", "wrong", group, topic)
+  let consumer =
+    broker.logged_in(broker, inbox, "reader", "wrong", group, topic)
   assert refused_with(inbox, consumer)
     == prague.LoginRefused(
       "Authentication failed: Invalid username or password",
@@ -351,9 +375,11 @@ pub fn what_the_login_may_not_do_is_news_test() {
   let topic = broker.topic(broker, 1)
   let inbox = broker.inbox()
   let group = broker.unique("group")
-  let consumer = as_(broker, inbox, "reader", "reader", group, topic)
+  let consumer =
+    broker.logged_in(broker, inbox, "reader", "reader", group, topic)
   assert refused_with(inbox, consumer) == prague.GroupForbidden(group)
-  let consumer = as_(broker, inbox, "stranger", "stranger", group, topic)
+  let consumer =
+    broker.logged_in(broker, inbox, "stranger", "stranger", group, topic)
   assert refused_with(inbox, consumer) == prague.TopicForbidden(topic)
 }
 
@@ -362,7 +388,8 @@ pub fn a_topic_that_is_not_there_yet_test() {
   let topic = broker.unique("topic")
   let group = broker.group(broker)
   let inbox = broker.inbox()
-  let root = broker.start(as_(broker, inbox, "admin", "admin", group, topic))
+  let root =
+    broker.start(broker.logged_in(broker, inbox, "admin", "admin", group, topic))
   let assert prague.Disconnected(problem, retry_in_ms: 100) =
     broker.next(inbox, "Disconnected")
   assert problem == prague.NoSuchTopic(topic)
@@ -371,30 +398,6 @@ pub fn a_topic_that_is_not_there_yet_test() {
   assert broker.next(inbox, "Connected") == prague.Connected
   assert broker.bodies(inbox, 1) == ["there"]
   assert broker.stop_tree(root) == "shutdown"
-}
-
-fn over_tls(
-  broker: Broker,
-  inbox: Inbox,
-  group: String,
-  topic: String,
-  host: String,
-  trust: prague.Trust,
-) -> prague.Consumer {
-  prague.consumer(
-    name: inbox.name,
-    servers: [Server(host, broker.tls_port)],
-    login: prague.Plain(username: "reader", password: "reader"),
-    group:,
-    topics: [topic],
-    on_message: fn(message) {
-      process.send(inbox.messages, message)
-      prague.Done
-    },
-    on_event: process.send(inbox.events, _),
-  )
-  |> prague.security(prague.Tls(trust))
-  |> prague.reconnect(first_ms: 100, longest_ms: 300)
 }
 
 pub fn certificates_are_checked_test() {
@@ -408,7 +411,7 @@ pub fn certificates_are_checked_test() {
   }
   assert refused_with(
       inbox,
-      over_tls(
+      broker.over_tls(
         broker,
         inbox,
         group,
@@ -420,13 +423,13 @@ pub fn certificates_are_checked_test() {
     == unreachable("localhost", "TLS unknown_ca")
   assert refused_with(
       inbox,
-      over_tls(broker, inbox, group, topic, "127.0.0.1", authority),
+      broker.over_tls(broker, inbox, group, topic, "127.0.0.1", authority),
     )
     == unreachable("127.0.0.1", "TLS bad_certificate")
   let assert prague.Unreachable([#(Server("localhost", port), why)]) =
     refused_with(
       inbox,
-      over_tls(
+      broker.over_tls(
         broker,
         inbox,
         group,
@@ -441,7 +444,14 @@ pub fn certificates_are_checked_test() {
   assert broker.write(broker, topic, 0, ["a"]) == 0
   assert broker.write(broker, topic, 1, ["b"]) == 0
   let root =
-    broker.start(over_tls(broker, inbox, group, topic, "localhost", authority))
+    broker.start(broker.over_tls(
+      broker,
+      inbox,
+      group,
+      topic,
+      "localhost",
+      authority,
+    ))
   assert list.sort(broker.bodies(inbox, 2), string.compare) == ["a", "b"]
   assert broker.places(broker, group, topic, [#(0, 1), #(1, 1)])
     == [#(0, 1), #(1, 1)]
@@ -490,6 +500,21 @@ pub fn stopping_does_not_wait_for_a_silent_broker_test() {
   assert broker.stop_tree(root) == "shutdown"
 }
 
+pub fn a_supervisor_does_not_wait_for_a_silent_broker_test() {
+  use broker <- broker.with_broker
+  let topic = broker.topic(broker, 1)
+  let group = broker.group(broker)
+  assert broker.write(broker, topic, 0, ["a"]) == 0
+  let inbox = broker.inbox()
+  let root = broker.start(broker.consumer(broker, inbox, group, [topic]))
+  assert broker.bodies(inbox, 1) == ["a"]
+  broker.paused(broker, fn() {
+    let before = broker.now_ms()
+    assert broker.stop_tree(root) == "shutdown"
+    assert broker.now_ms() - before < 7000
+  })
+}
+
 pub fn a_group_shares_its_partitions_test() {
   use broker <- broker.with_broker
   let topic = broker.topic(broker, 4)
@@ -507,7 +532,7 @@ pub fn a_group_shares_its_partitions_test() {
   let two = broker.inbox()
   let second = broker.consumer(broker, two, group, [topic])
   let second_root = broker.start(second)
-  assert broker.next(one, "Revoked") == prague.Revoked(unfinished: 0)
+  assert broker.next(one, "Released") == prague.Released(unfinished: 0)
   let assert prague.Assigned(some) = broker.next(one, "Assigned")
   let assert prague.Assigned(others) = broker.next(two, "Assigned")
   assert list.length(some) == 2
@@ -550,7 +575,7 @@ pub fn sharing_out_again_waits_for_what_is_in_hand_test() {
   let second_root = broker.start(broker.consumer(broker, two, group, [topic]))
   process.sleep(1500)
   list.each(read, prague.done(one.name, _))
-  assert broker.next(one, "Revoked") == prague.Revoked(unfinished: 0)
+  assert broker.next(one, "Released") == prague.Released(unfinished: 0)
   let assert prague.Assigned([partition]) = broker.next(two, "Assigned")
   assert partition.from == Some(3)
   assert broker.nothing_more(two, 500)
@@ -581,22 +606,7 @@ fn surviving(
   let group = broker.group(broker)
   let inbox = broker.inbox()
   let name = inbox.name
-  let consumer =
-    prague.consumer(
-      name:,
-      servers: [Server("localhost", broker.port)],
-      login: prague.Plain(username: "reader", password: "reader"),
-      group:,
-      topics: [topic],
-      on_message: fn(message) {
-        process.send(inbox.messages, message)
-        prague.Done
-      },
-      on_event: process.send(inbox.events, _),
-    )
-    |> prague.security(prague.Unencrypted)
-    |> prague.session_timeout(3000)
-    |> prague.reconnect(first_ms: 100, longest_ms: 1000)
+  let consumer = broker.consumer(broker, inbox, group, [topic])
   let root = broker.start(consumer)
   let committed = fn(each) {
     assert broker.places(broker, group, topic, [#(0, each), #(1, each)])

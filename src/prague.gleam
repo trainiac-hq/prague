@@ -1,3 +1,10 @@
+//// Reads Kafka topics as a member of a consumer group.
+////
+//// A group has a place in each partition, which moves on past a message once that
+//// one is done and all those before it are. So no message is lost, and one can come
+//// twice: what isn't done comes again after a crash or a lost connection, and when
+//// the group shares its partitions out again.
+
 import exception
 import gleam/bit_array
 import gleam/bool
@@ -5,6 +12,7 @@ import gleam/dict.{type Dict}
 import gleam/dynamic.{type Dynamic}
 import gleam/erlang/atom
 import gleam/erlang/process.{type Name, type Pid, type Subject}
+import gleam/erlang/reference.{type Reference}
 import gleam/int
 import gleam/list
 import gleam/option.{type Option, None, Some}
@@ -12,9 +20,10 @@ import gleam/otp/actor
 import gleam/otp/static_supervisor as supervisor
 import gleam/otp/supervision
 import gleam/result
+import gleam/string
 import prague/internal/ledger.{type Ledger}
-import prague/internal/otp
 
+/// A consumer and its settings. `consumer` makes one, and `supervised` runs it.
 pub opaque type Consumer {
   Consumer(
     name: Name(Signal),
@@ -32,6 +41,18 @@ pub opaque type Consumer {
   )
 }
 
+/// Describe a consumer.
+///
+/// Make its `name` once, when your program starts. Each call of `process.new_name`
+/// makes an atom, which is never freed.
+///
+/// Any of its `servers` will do, because they say where the others are.
+///
+/// `on_message` is called with a partition's messages one at a time and in order,
+/// and with those of different partitions at the same time.
+///
+/// `on_event` is called by whichever of the consumer's processes has the news. Have
+/// it do little.
 pub fn consumer(
   name name: Name(Signal),
   servers servers: List(Server),
@@ -44,8 +65,9 @@ pub fn consumer(
   Consumer(
     name:,
     servers:,
+    // A function, so that printing a consumer doesn't print its password.
     login: case login {
-      Nobody -> None
+      Anonymous -> None
       Plain(username:, password:) -> Some(fn() { #(username, password) })
     },
     group:,
@@ -60,33 +82,49 @@ pub fn consumer(
   )
 }
 
+/// Where a server listens.
 pub type Server {
   Server(host: String, port: Int)
 }
 
+/// Who the servers are told it is.
 pub type Login {
-  Nobody
+  /// It doesn't log in.
+  Anonymous
+  /// It logs in with SASL PLAIN.
   Plain(username: String, password: String)
 }
 
+/// Set how many bytes of a partition's messages may wait to be done before no more of
+/// them is read. It's 8 MB unless you say.
 pub fn backlog(consumer: Consumer, bytes bytes: Int) -> Consumer {
   Consumer(..consumer, backlog: bytes)
 }
 
+/// Set whether what's sent is encrypted. It's `Tls(SystemCertificates)` unless you
+/// say.
 pub fn security(consumer: Consumer, security: Security) -> Consumer {
   Consumer(..consumer, security:)
 }
 
+/// Whether what's sent is encrypted.
 pub type Security {
   Tls(trust: Trust)
+  /// Anyone on the way can read it, and the password.
   Unencrypted
 }
 
+/// Which certificates are accepted from servers, whose names are checked as well.
 pub type Trust {
+  /// They're signed by an authority that the system trusts.
   SystemCertificates
+  /// They're signed by an authority in this PEM file.
   CertificateFile(path: String)
 }
 
+/// Set how long to wait before what failed is tried again. It's `first_ms`, and twice
+/// as long each time after that, up to `longest_ms`. They're a second and a minute
+/// unless you say.
 pub fn reconnect(
   consumer: Consumer,
   first_ms first_ms: Int,
@@ -100,68 +138,108 @@ pub fn reconnect(
   )
 }
 
-pub fn session_timeout(consumer: Consumer, milliseconds: Int) -> Consumer {
+/// Set how long the group keeps the partitions of a consumer that has gone silent. It's
+/// 45 seconds unless you say, and is counted in whole ones.
+pub fn session_timeout(
+  consumer: Consumer,
+  milliseconds milliseconds: Int,
+) -> Consumer {
   Consumer(..consumer, session_ms: milliseconds)
 }
 
+/// A message as Kafka has it.
 pub type Message {
   Message(
     topic: String,
     partition: Int,
+    /// Where it is in the partition.
     offset: Int,
+    /// When it was written, in milliseconds since 1970.
     at_ms: Option(Int),
+    /// Empty when it has none.
     key: BitArray,
     headers: List(#(String, BitArray)),
     body: BitArray,
   )
 }
 
+/// What `on_message` says of a message.
 pub type Next {
+  /// It's done.
   Done
+  /// It isn't yet. Call `done` when it is.
   Later
 }
 
+/// Say that a message that was to be done `Later` is done. Messages can be done in any
+/// order, and by any process. One whose partition has gone to another consumer comes
+/// again there all the same.
 pub fn done(name: Name(Signal), message: Message) -> Nil {
   tell(name, Finished(message.topic, message.partition, message.offset))
 }
 
-fn tell(name: Name(signal), signal: signal) -> Nil {
-  exception.rescue(fn() { process.send(process.named_subject(name), signal) })
-  |> result.unwrap(Nil)
-}
+@external(erlang, "prague_ffi", "tell")
+fn tell(name: Name(signal), signal: signal) -> Nil
 
+/// News of a consumer.
 pub type Event {
+  /// The servers were reached, and let it in.
   Connected
+  /// They weren't or didn't, or it has lost them. It tries again in this long.
   Disconnected(problem: Problem, retry_in_ms: Int)
+  /// The group gave it these partitions.
   Assigned(partitions: List(Partition))
-  Revoked(unfinished: Int)
+  /// It has let its partitions go. This many messages weren't done, and come again.
+  Released(unfinished: Int)
+  /// Nothing is read from a partition for this long.
   Interrupted(topic: String, partition: Int, problem: Problem, retry_in_ms: Int)
+  /// The messages at the group's place in a partition aren't kept any more. It goes on
+  /// from the oldest there is.
   Skipped(topic: String, partition: Int, place: Option(Int))
 }
 
+/// A partition, and the group's place in it if it has one.
 pub type Partition {
   Partition(topic: String, number: Int, from: Option(Int))
 }
 
+/// What went wrong.
 pub type Problem {
+  /// None of the servers could be reached, each for its own reason.
   Unreachable(servers: List(#(Server, String)))
+  /// The servers don't take the login, and say why.
   LoginRefused(said: String)
+  /// There's no such topic, or the login may not know of it.
   NoSuchTopic(topic: String)
+  /// The login may not read the topic.
   TopicForbidden(topic: String)
+  /// The login may not be in the group.
   GroupForbidden(group: String)
+  /// The servers refuse, with this error of Kafka's.
   Refused(code: String)
+  /// What was read makes no sense. It's read again, and not passed over.
   Unreadable(why: String)
+  /// `on_message` crashed. It's given the message again.
   HandlerCrashed(exception: exception.Exception)
+  /// A connection ended, or a process that the consumer needs.
   Lost(why: String)
 }
 
+/// What became of a consumer that was stopped.
 pub type Stopped {
+  /// It left its group. This many messages weren't done, and come again.
   Left(unfinished: Int)
+  /// It couldn't tell its group in time, which keeps its partitions for as long as
+  /// `session_timeout` says.
   Abandoned(unfinished: Int)
+  /// It crashed before it had stopped.
   Crashed(reason: process.ExitReason)
+  /// No consumer has this name.
   NotRunning
 }
 
+/// A child for a supervisor of yours. It leaves its group when the supervisor stops it,
+/// as it does with `stop`.
 pub fn supervised(
   consumer: Consumer,
 ) -> supervision.ChildSpecification(supervisor.Supervisor) {
@@ -177,6 +255,8 @@ pub fn supervised(
   |> supervisor.supervised
 }
 
+/// Have the consumer with this name read no more, wait a few seconds for what's in hand
+/// to be done, and leave its group. It stays stopped for as long as its supervisor runs.
 pub fn stop(name: Name(Signal)) -> Stopped {
   let subject = process.named_subject(name)
   case process.subject_owner(subject) {
@@ -242,18 +322,18 @@ fn start_coordinator(
   session_ms: Int,
 ) -> Result(Pid, String)
 
-type Coordinating {
-  KafkaAssigned(coordinator: Pid, generation: Int, partitions: List(Partition))
-  KafkaRevoked(coordinator: Pid, from: From)
+type Word {
+  Given(generation: Int, partitions: List(Partition))
+  Taken(from: From)
 }
 
 type From
 
-@external(erlang, "prague_ffi", "coerce")
-fn coordinating(message: Dynamic) -> Coordinating
+@external(erlang, "gleam@function", "identity")
+fn coordinators_signal(message: Dynamic) -> Signal
 
-@external(erlang, "prague_ffi", "answer")
-fn answer(from: From) -> Nil
+@external(erlang, "prague_ffi", "let_go")
+fn let_go(from: From) -> Nil
 
 @external(erlang, "prague_ffi", "ack")
 fn ack(
@@ -267,28 +347,40 @@ fn ack(
 @external(erlang, "prague_ffi", "leave")
 fn leave(coordinator: Pid, within_ms: Int) -> Bool
 
-@external(erlang, "prague_fetcher", "start_link")
+@external(erlang, "prague_fetcher", "start")
 fn start_fetcher(
   connection: Connection,
   topic: String,
   partition: Int,
-  at_once: Int,
+  bytes_at_once: Int,
+  tell: fn(Answer) -> Nil,
 ) -> Pid
 
 @external(erlang, "prague_fetcher", "fetch")
 fn fetch(fetcher: Pid, from: Option(Int)) -> Nil
 
-type Received {
-  KafkaFetched(fetcher: Pid, next: Int, messages: List(Message))
-  KafkaGone(fetcher: Pid)
-  KafkaFailed(fetcher: Pid, problem: Problem)
+type Answer {
+  Fetched(next: Int, messages: List(Message))
+  Gone
+  Failed(problem: Problem)
 }
 
-@external(erlang, "prague_ffi", "coerce")
-fn received(message: Dynamic) -> Received
+type InHand
+
+@external(erlang, "prague_ffi", "new_in_hand")
+fn new_in_hand() -> InHand
+
+@external(erlang, "prague_ffi", "put_in_hand")
+fn put_in_hand(in_hand: InHand, messages: Int) -> Nil
+
+@external(erlang, "prague_ffi", "count_in_hand")
+fn count_in_hand(in_hand: InHand) -> Int
 
 @external(erlang, "prague_ffi", "stop")
 fn stop_process(pid: Pid, within_ms: Int) -> Nil
+
+@external(erlang, "prague_ffi", "exit_as")
+fn end(reason: process.ExitReason) -> anything
 
 const settle_ms = 5000
 
@@ -307,7 +399,7 @@ type Link {
     checker: Option(Pid),
     client: Option(Pid),
     awaited: Bool,
-    failures: Int,
+    retry_ms: Int,
     retired: Bool,
   )
 }
@@ -337,7 +429,7 @@ fn start_connection(consumer: Consumer) -> actor.StartResult(Nil) {
       checker: None,
       client: None,
       awaited: False,
-      failures: 0,
+      retry_ms: consumer.retry_first_ms,
       retired: False,
     ))
     |> actor.selecting(
@@ -357,9 +449,9 @@ fn start_connection(consumer: Consumer) -> actor.StartResult(Nil) {
 
 fn handle_link(link: Link, signal: LinkSignal) -> Link {
   case signal {
-    Connect -> look(link)
-    Checked(checked) -> checked_link(Link(..link, checker: None), checked)
-    Awaiting -> ready(Link(..link, awaited: True))
+    Connect -> check_servers(link)
+    Checked(checked) -> connect(Link(..link, checker: None), checked)
+    Awaiting -> announce(Link(..link, awaited: True))
     Retire -> {
       stop_client(link)
       Link(..link, client: None, retired: True)
@@ -368,9 +460,9 @@ fn handle_link(link: Link, signal: LinkSignal) -> Link {
   }
 }
 
-fn look(link: Link) -> Link {
-  let looking = option.is_some(link.checker)
-  use <- bool.guard(looking || link.retired, link)
+fn check_servers(link: Link) -> Link {
+  let checking = option.is_some(link.checker)
+  use <- bool.guard(checking || link.retired, link)
   let self = link.self
   let connection = link.connection
   let consumer = link.consumer
@@ -382,7 +474,7 @@ fn look(link: Link) -> Link {
   Link(..link, checker: Some(checker))
 }
 
-fn checked_link(link: Link, checked: Result(Nil, Problem)) -> Link {
+fn connect(link: Link, checked: Result(Nil, Problem)) -> Link {
   use <- bool.guard(link.retired, link)
   let started = {
     use Nil <- result.try(checked)
@@ -390,35 +482,29 @@ fn checked_link(link: Link, checked: Result(Nil, Problem)) -> Link {
     |> result.map_error(Lost)
   }
   case started {
-    Error(problem) -> unreached(link, problem)
+    Error(problem) -> disconnected(link, problem)
     Ok(client) -> {
       link.consumer.on_event(Connected)
-      Link(..link, client: Some(client), failures: 0) |> ready
+      let retry_ms = link.consumer.retry_first_ms
+      announce(Link(..link, client: Some(client), retry_ms:))
     }
   }
 }
 
-fn ready(link: Link) -> Link {
+fn announce(link: Link) -> Link {
   use <- bool.guard(!link.awaited || option.is_none(link.client), link)
   tell(link.consumer.name, Ready)
   Link(..link, awaited: False)
 }
 
-fn unreached(link: Link, problem: Problem) -> Link {
-  let failures = link.failures + 1
-  let delay = retry_delay(link.consumer, failures)
-  process.send_after(link.self, delay, Connect)
-  link.consumer.on_event(Disconnected(problem, retry_in_ms: delay))
-  Link(..link, failures:)
+fn disconnected(link: Link, problem: Problem) -> Link {
+  process.send_after(link.self, link.retry_ms, Connect)
+  link.consumer.on_event(Disconnected(problem, retry_in_ms: link.retry_ms))
+  Link(..link, retry_ms: doubled(link.retry_ms, link.consumer))
 }
 
-fn retry_delay(consumer: Consumer, failures: Int) -> Int {
-  doubled(consumer.retry_first_ms, consumer.retry_longest_ms, failures)
-}
-
-fn doubled(delay: Int, longest: Int, failures: Int) -> Int {
-  use <- bool.guard(failures <= 1 || delay >= longest, int.min(delay, longest))
-  doubled(delay * 2, longest, failures - 1)
+fn doubled(retry_ms: Int, consumer: Consumer) -> Int {
+  int.min(retry_ms * 2, consumer.retry_longest_ms)
 }
 
 fn link_exited(link: Link, exit: process.ExitMessage) -> Link {
@@ -427,25 +513,17 @@ fn link_exited(link: Link, exit: process.ExitMessage) -> Link {
     end(exit.reason)
   })
   use <- bool.lazy_guard(Some(exit.pid) == link.client, fn() {
-    unreached(Link(..link, client: None), ended(exit.reason))
+    disconnected(Link(..link, client: None), ended(exit.reason))
   })
-  let found = Some(exit.pid) != link.checker
-  use <- bool.guard(found || link.retired, link)
-  unreached(Link(..link, checker: None), ended(exit.reason))
+  let was_checking = Some(exit.pid) == link.checker
+  use <- bool.guard(!was_checking || link.retired, link)
+  disconnected(Link(..link, checker: None), ended(exit.reason))
 }
 
 fn stop_client(link: Link) -> Nil {
   case link.client {
     Some(client) -> stop_process(client, stopping_ms)
     None -> Nil
-  }
-}
-
-fn end(reason: process.ExitReason) -> anything {
-  case reason {
-    process.Normal -> otp.exit(otp.Shutdown)
-    process.Killed -> otp.exit(process.Killed)
-    process.Abnormal(reason:) -> otp.exit(reason)
   }
 }
 
@@ -459,18 +537,22 @@ type Membership {
     generation: Int,
     readers: Dict(#(String, Int), Reader),
     settling: Option(Settling),
-    waits: Int,
-    failures: Int,
+    retry_ms: Int,
     stopped: Bool,
   )
 }
 
 type Reader {
-  Reader(pid: Pid, subject: Subject(ReaderSignal))
+  Reader(pid: Pid, subject: Subject(ReaderSignal), in_hand: InHand)
 }
 
 type Settling {
-  Settling(wait: Int, unfinished: Int, answers: List(From), then: List(Then))
+  Settling(
+    wait: Reference,
+    unfinished: Int,
+    askers: List(From),
+    then: List(Then),
+  )
 }
 
 type Then {
@@ -478,14 +560,15 @@ type Then {
   End(reason: process.ExitReason)
 }
 
+/// What a consumer is sent.
 pub opaque type Signal {
   Join
   Ready
-  Coordinating(Coordinating)
+  CoordinatorSaid(coordinator: Pid, word: Word)
   Finished(topic: String, partition: Int, offset: Int)
   MovedOn(topic: String, partition: Int, offset: Int)
-  Settled(topic: String, partition: Int, unfinished: Int)
-  Overdue(wait: Int)
+  Settled(topic: String, partition: Int)
+  Overdue(wait: Reference)
   Stop(reply: Subject(Stopped))
   Exited(process.ExitMessage)
 }
@@ -504,16 +587,18 @@ fn start_membership(consumer: Consumer) -> actor.StartResult(Nil) {
       generation: 0,
       readers: dict.new(),
       settling: None,
-      waits: 0,
-      failures: 0,
+      retry_ms: consumer.retry_first_ms,
       stopped: False,
     ))
     |> actor.selecting(
       process.new_selector()
       |> process.select(self)
       |> process.select_trapped_exits(Exited)
-      |> process.select_record(atom.create("kafka_assigned"), 3, told)
-      |> process.select_record(atom.create("kafka_revoked"), 2, told),
+      |> process.select_record(
+        atom.create("coordinator_said"),
+        2,
+        coordinators_signal,
+      ),
     )
     |> actor.returning(Nil)
     |> Ok
@@ -525,10 +610,6 @@ fn start_membership(consumer: Consumer) -> actor.StartResult(Nil) {
   |> actor.start
 }
 
-fn told(message: Dynamic) -> Signal {
-  Coordinating(coordinating(message))
-}
-
 fn handle(membership: Membership, signal: Signal) -> Membership {
   case signal {
     Join -> {
@@ -536,18 +617,21 @@ fn handle(membership: Membership, signal: Signal) -> Membership {
       membership
     }
     Ready -> join(membership)
-    Coordinating(KafkaAssigned(coordinator:, generation:, partitions:)) -> {
+    CoordinatorSaid(coordinator:, word:) -> {
       let left = membership.coordinator != Some(coordinator)
-      use <- bool.guard(left, membership)
-      assigned(membership, generation, partitions)
-    }
-    Coordinating(KafkaRevoked(coordinator:, from:)) -> {
-      let left = membership.coordinator != Some(coordinator)
-      use <- bool.lazy_guard(left, fn() {
-        answer(from)
-        membership
-      })
-      settle(membership, answers: [from], then: [])
+      case word {
+        Given(generation:, partitions:) -> {
+          use <- bool.guard(left, membership)
+          assigned(membership, generation, partitions)
+        }
+        Taken(from:) -> {
+          use <- bool.lazy_guard(left, fn() {
+            let_go(from)
+            membership
+          })
+          settle(membership, askers: [from], then: [])
+        }
+      }
     }
     Finished(topic:, partition:, offset:) -> {
       case dict.get(membership.readers, #(topic, partition)) {
@@ -566,10 +650,9 @@ fn handle(membership: Membership, signal: Signal) -> Membership {
       }
       membership
     }
-    Settled(topic:, partition:, unfinished:) ->
-      settled(membership, #(topic, partition), unfinished)
+    Settled(topic:, partition:) -> settled(membership, #(topic, partition))
     Overdue(wait:) -> overdue(membership, wait)
-    Stop(reply:) -> settle(membership, answers: [], then: [Leave(reply)])
+    Stop(reply:) -> settle(membership, askers: [], then: [Leave(reply)])
     Exited(exit) -> exited(membership, exit)
   }
 }
@@ -587,17 +670,16 @@ fn join(membership: Membership) -> Membership {
     )
   {
     Ok(coordinator) -> Membership(..membership, coordinator: Some(coordinator))
-    Error(why) -> out(membership, Lost(why))
+    Error(why) -> rejoin_later(membership, Lost(why))
   }
 }
 
-fn out(membership: Membership, problem: Problem) -> Membership {
+fn rejoin_later(membership: Membership, problem: Problem) -> Membership {
   use <- bool.guard(membership.stopped, membership)
-  let failures = membership.failures + 1
-  let delay = retry_delay(membership.consumer, failures)
-  process.send_after(membership.self, delay, Join)
-  membership.consumer.on_event(Disconnected(problem, retry_in_ms: delay))
-  Membership(..membership, failures:)
+  let retry_ms = membership.retry_ms
+  process.send_after(membership.self, retry_ms, Join)
+  membership.consumer.on_event(Disconnected(problem, retry_in_ms: retry_ms))
+  Membership(..membership, retry_ms: doubled(retry_ms, membership.consumer))
 }
 
 fn assigned(
@@ -608,137 +690,138 @@ fn assigned(
   membership.consumer.on_event(Assigned(partitions))
   let readers =
     list.map(partitions, fn(partition) {
-      let assert Ok(started) = start_reader(membership, partition)
+      let in_hand = new_in_hand()
+      let assert Ok(started) = start_reader(membership, partition, in_hand)
         as "prague: a reader didn't start"
       #(
         #(partition.topic, partition.number),
-        Reader(pid: started.pid, subject: started.data),
+        Reader(pid: started.pid, subject: started.data, in_hand:),
       )
     })
   Membership(
     ..membership,
     generation:,
     readers: dict.from_list(readers),
-    failures: 0,
+    retry_ms: membership.consumer.retry_first_ms,
   )
 }
 
 fn settle(
   membership: Membership,
-  answers answers: List(From),
+  askers askers: List(From),
   then then: List(Then),
 ) -> Membership {
-  let settling = case membership.settling {
-    Some(settling) ->
-      Settling(
-        ..settling,
-        answers: list.append(settling.answers, answers),
-        then: list.append(settling.then, then),
-      )
-    None -> {
-      let wait = membership.waits + 1
-      list.each(dict.values(membership.readers), fn(reader) {
-        process.send(reader.subject, Close)
-      })
-      process.send_after(membership.self, settle_ms + overdue_ms, Overdue(wait))
-      Settling(wait:, unfinished: 0, answers:, then:)
-    }
-  }
-  let membership =
-    Membership(
-      ..membership,
-      waits: int.max(membership.waits, settling.wait),
-      settling: Some(settling),
+  let settling =
+    option.lazy_unwrap(membership.settling, fn() { close_readers(membership) })
+  let settling =
+    Settling(
+      ..settling,
+      askers: list.append(settling.askers, askers),
+      then: list.append(settling.then, then),
     )
+  let membership = Membership(..membership, settling: Some(settling))
   case dict.is_empty(membership.readers) {
     True -> finish(membership, settling)
     False -> membership
   }
 }
 
-fn settled(
-  membership: Membership,
-  reader: #(String, Int),
-  unfinished: Int,
-) -> Membership {
-  let readers = dict.delete(membership.readers, reader)
-  let membership = Membership(..membership, readers:)
+fn close_readers(membership: Membership) -> Settling {
+  let settling = new_settling()
+  list.each(dict.values(membership.readers), fn(reader) {
+    process.send(reader.subject, Close)
+  })
+  process.send_after(
+    membership.self,
+    settle_ms + overdue_ms,
+    Overdue(settling.wait),
+  )
+  settling
+}
+
+fn new_settling() -> Settling {
+  Settling(wait: reference.new(), unfinished: 0, askers: [], then: [])
+}
+
+fn settled(membership: Membership, partition: #(String, Int)) -> Membership {
+  let settled = {
+    use settling <- result.try(option.to_result(membership.settling, Nil))
+    use reader <- result.map(dict.get(membership.readers, partition))
+    let readers = dict.delete(membership.readers, partition)
+    let unfinished = settling.unfinished + count_in_hand(reader.in_hand)
+    let settling = Settling(..settling, unfinished:)
+    let membership =
+      Membership(..membership, readers:, settling: Some(settling))
+    case dict.is_empty(readers) {
+      True -> released(membership, settling)
+      False -> membership
+    }
+  }
+  result.unwrap(settled, membership)
+}
+
+fn overdue(membership: Membership, wait: Reference) -> Membership {
   case membership.settling {
     None -> membership
     Some(settling) -> {
-      let unfinished = settling.unfinished + unfinished
-      let settling = Settling(..settling, unfinished:)
-      case dict.is_empty(readers) {
-        True -> all_settled(membership, settling)
-        False -> Membership(..membership, settling: Some(settling))
-      }
+      use <- bool.guard(settling.wait != wait, membership)
+      release(membership, settling, within_ms: 0)
     }
   }
 }
 
-fn overdue(membership: Membership, wait: Int) -> Membership {
-  case membership.settling {
-    Some(settling) if settling.wait == wait -> {
-      let late = stop_readers(membership, 0)
-      all_settled(
-        Membership(..membership, readers: dict.new()),
-        Settling(..settling, unfinished: settling.unfinished + late),
-      )
-    }
-    Some(settling) -> Membership(..membership, settling: Some(settling))
-    None -> membership
-  }
+fn release(
+  membership: Membership,
+  settling: Settling,
+  within_ms within_ms: Int,
+) -> Membership {
+  let unfinished =
+    list.fold(
+      dict.values(membership.readers),
+      settling.unfinished,
+      fn(sum, reader) {
+        stop_process(reader.pid, within_ms)
+        sum + count_in_hand(reader.in_hand)
+      },
+    )
+  Membership(..membership, readers: dict.new())
+  |> released(Settling(..settling, unfinished:))
 }
 
-fn stop_readers(membership: Membership, within_ms: Int) -> Int {
-  let readers = dict.values(membership.readers)
-  list.each(readers, fn(reader) { stop_process(reader.pid, within_ms) })
-  list.length(readers)
-}
-
-fn all_settled(membership: Membership, settling: Settling) -> Membership {
-  membership.consumer.on_event(Revoked(settling.unfinished))
+fn released(membership: Membership, settling: Settling) -> Membership {
+  membership.consumer.on_event(Released(settling.unfinished))
   finish(membership, settling)
 }
 
 fn finish(membership: Membership, settling: Settling) -> Membership {
-  list.each(settling.answers, answer)
+  list.each(settling.askers, let_go)
   let membership = Membership(..membership, settling: None)
-  use membership, then <- list.fold(settling.then, membership)
-  case then {
-    Leave(reply:) -> {
-      let #(membership, left) = leave_group(membership)
-      process.send(reply, case left {
-        True -> Left(settling.unfinished)
-        False -> Abandoned(settling.unfinished)
-      })
-      tell(link_name(membership.consumer), Retire)
-      Membership(..membership, stopped: True)
+  use <- bool.guard(list.is_empty(settling.then), membership)
+  let stopped = leave_group(membership, settling.unfinished)
+  list.each(settling.then, fn(then) {
+    case then {
+      Leave(reply:) -> process.send(reply, stopped)
+      End(reason:) -> end(reason)
     }
-    End(reason:) ->
-      case membership.coordinator {
-        Some(coordinator) ->
-          case leave(coordinator, leaving_ms) {
-            True | False -> end(reason)
-          }
-        None -> end(reason)
-      }
-  }
+  })
+  tell(link_name(membership.consumer), Retire)
+  Membership(..membership, coordinator: None, stopped: True)
 }
 
-fn leave_group(membership: Membership) -> #(Membership, Bool) {
+fn leave_group(membership: Membership, unfinished: Int) -> Stopped {
   case membership.coordinator {
-    None -> #(membership, True)
-    Some(coordinator) -> #(
-      Membership(..membership, coordinator: None),
-      leave(coordinator, leaving_ms),
-    )
+    None -> Left(unfinished)
+    Some(coordinator) ->
+      case leave(coordinator, leaving_ms) {
+        True -> Left(unfinished)
+        False -> Abandoned(unfinished)
+      }
   }
 }
 
 fn exited(membership: Membership, exit: process.ExitMessage) -> Membership {
   use <- bool.lazy_guard(exit.pid == membership.parent, fn() {
-    settle(membership, answers: [], then: [End(exit.reason)])
+    settle(membership, askers: [], then: [End(exit.reason)])
   })
   use <- bool.lazy_guard(Some(exit.pid) == membership.coordinator, fn() {
     coordinator_ended(membership, ended(exit.reason))
@@ -752,18 +835,14 @@ fn exited(membership: Membership, exit: process.ExitMessage) -> Membership {
 }
 
 fn coordinator_ended(membership: Membership, problem: Problem) -> Membership {
-  let unfinished = stop_readers(membership, stopping_ms)
-  let membership =
-    Membership(..membership, coordinator: None, readers: dict.new())
-  case membership.settling {
-    Some(settling) ->
-      all_settled(
-        membership,
-        Settling(..settling, unfinished: settling.unfinished + unfinished),
-      )
-    None -> membership
+  let membership = Membership(..membership, coordinator: None)
+  case dict.is_empty(membership.readers) {
+    True -> membership
+    False ->
+      option.lazy_unwrap(membership.settling, new_settling)
+      |> release(membership, _, within_ms: stopping_ms)
   }
-  |> out(problem)
+  |> rejoin_later(problem)
 }
 
 type Reading {
@@ -782,7 +861,8 @@ type Reading {
     queue: List(Message),
     queued: Int,
     ledger: Ledger,
-    failures: Int,
+    in_hand: InHand,
+    retry_ms: Int,
     closing: Bool,
     late: Bool,
   )
@@ -790,7 +870,7 @@ type Reading {
 
 type ReaderSignal {
   Begin
-  Came(Received)
+  Answered(by: Pid, answer: Answer)
   Work
   IsDone(offset: Int)
   Close
@@ -801,9 +881,9 @@ type ReaderSignal {
 fn start_reader(
   membership: Membership,
   partition: Partition,
+  in_hand: InHand,
 ) -> actor.StartResult(Subject(ReaderSignal)) {
   let parent = process.self()
-  let came = fn(message) { Came(received(message)) }
   actor.new_with_initialiser(5000, fn(self) {
     process.trap_exits(True)
     process.send(self, Begin)
@@ -822,17 +902,15 @@ fn start_reader(
       queue: [],
       queued: 0,
       ledger: ledger.new(),
-      failures: 0,
+      in_hand:,
+      retry_ms: membership.consumer.retry_first_ms,
       closing: False,
       late: False,
     ))
     |> actor.selecting(
       process.new_selector()
       |> process.select(self)
-      |> process.select_trapped_exits(ReaderExited)
-      |> process.select_record(atom.create("kafka_fetched"), 3, came)
-      |> process.select_record(atom.create("kafka_gone"), 1, came)
-      |> process.select_record(atom.create("kafka_failed"), 2, came),
+      |> process.select_trapped_exits(ReaderExited),
     )
     |> actor.returning(self)
     |> Ok
@@ -845,21 +923,19 @@ fn handle_reader(
   reading: Reading,
   signal: ReaderSignal,
 ) -> actor.Next(Reading, ReaderSignal) {
-  let reading = read(reading, signal) |> ask
+  let reading = read(reading, signal) |> fetch_more
   let unfinished = ledger.unfinished(reading.ledger)
+  put_in_hand(reading.in_hand, unfinished)
   let settled = reading.closing && { reading.late || unfinished == 0 }
   use <- bool.guard(!settled, actor.continue(reading))
-  process.send(
-    reading.membership,
-    Settled(reading.topic, reading.partition, unfinished),
-  )
+  process.send(reading.membership, Settled(reading.topic, reading.partition))
   actor.stop()
 }
 
 fn read(reading: Reading, signal: ReaderSignal) -> Reading {
   case signal {
     Begin -> begin(reading)
-    Came(message) -> came(reading, message)
+    Answered(by:, answer:) -> answered(reading, by, answer)
     Work -> work(reading)
     IsDone(offset:) -> is_done(reading, offset)
     Close -> {
@@ -874,21 +950,23 @@ fn read(reading: Reading, signal: ReaderSignal) -> Reading {
 fn begin(reading: Reading) -> Reading {
   let fetching = option.is_some(reading.fetcher)
   use <- bool.guard(reading.closing || fetching, reading)
+  let self = reading.self
   let fetcher =
     start_fetcher(
       reading.connection,
       reading.topic,
       reading.partition,
-      at_once(reading.consumer.backlog),
+      bytes_at_once(reading.consumer.backlog),
+      fn(answer) { process.send(self, Answered(by: process.self(), answer:)) },
     )
   Reading(..reading, fetcher: Some(fetcher), ahead: reading.next)
 }
 
-fn at_once(backlog: Int) -> Int {
+fn bytes_at_once(backlog: Int) -> Int {
   int.clamp(backlog / 8, min: 65_536, max: 1_048_576)
 }
 
-fn ask(reading: Reading) -> Reading {
+fn fetch_more(reading: Reading) -> Reading {
   case reading.fetcher {
     None -> reading
     Some(fetcher) -> {
@@ -905,37 +983,45 @@ fn over_backlog(reading: Reading) -> Bool {
 }
 
 fn size(message: Message) -> Int {
-  bit_array.byte_size(message.key) + bit_array.byte_size(message.body)
+  list.fold(message.headers, 0, fn(sum, header) {
+    sum + string.byte_size(header.0) + bit_array.byte_size(header.1)
+  })
+  + bit_array.byte_size(message.key)
+  + bit_array.byte_size(message.body)
 }
 
 fn stop_fetching(reading: Reading) -> Reading {
+  stop_fetcher(reading)
+  Reading(..reading, fetcher: None, asked: False, queue: [], queued: 0)
+}
+
+fn stop_fetcher(reading: Reading) -> Nil {
   case reading.fetcher {
     Some(fetcher) -> stop_process(fetcher, stopping_ms)
     None -> Nil
   }
-  Reading(..reading, fetcher: None, asked: False, queue: [], queued: 0)
 }
 
 fn interrupted(reading: Reading, problem: Problem) -> Reading {
   use <- bool.guard(reading.closing, reading)
-  let failures = reading.failures + 1
-  let delay = retry_delay(reading.consumer, failures)
+  let retry_ms = reading.retry_ms
   reading.consumer.on_event(Interrupted(
     topic: reading.topic,
     partition: reading.partition,
     problem:,
-    retry_in_ms: delay,
+    retry_in_ms: retry_ms,
   ))
-  process.send_after(reading.self, delay, Begin)
-  Reading(..reading, failures:) |> stop_fetching
+  process.send_after(reading.self, retry_ms, Begin)
+  Reading(..reading, retry_ms: doubled(retry_ms, reading.consumer))
+  |> stop_fetching
 }
 
-fn came(reading: Reading, message: Received) -> Reading {
-  let stopped = reading.fetcher != Some(message.fetcher)
+fn answered(reading: Reading, fetcher: Pid, answer: Answer) -> Reading {
+  let stopped = reading.fetcher != Some(fetcher)
   use <- bool.guard(stopped, reading)
   let reading = Reading(..reading, asked: False)
-  case message {
-    KafkaFetched(fetcher:, next:, messages:) -> {
+  case answer {
+    Fetched(next:, messages:) -> {
       case list.is_empty(reading.queue) {
         True -> process.send(reading.self, Work)
         False -> Nil
@@ -944,22 +1030,20 @@ fn came(reading: Reading, message: Received) -> Reading {
         list.fold(messages, 0, fn(sum, message) { sum + size(message) })
       Reading(
         ..reading,
-        fetcher: Some(fetcher),
         ahead: Some(next),
         queue: list.append(reading.queue, messages),
         queued: reading.queued + bytes,
       )
     }
-    KafkaGone(fetcher:) -> {
+    Gone -> {
       reading.consumer.on_event(Skipped(
         topic: reading.topic,
         partition: reading.partition,
         place: reading.ahead,
       ))
-      Reading(..reading, fetcher: Some(fetcher), ahead: None, next: None)
+      Reading(..reading, ahead: None, next: None)
     }
-    KafkaFailed(fetcher:, problem:) ->
-      Reading(..reading, fetcher: Some(fetcher)) |> interrupted(problem)
+    Failed(problem:) -> interrupted(reading, problem)
   }
 }
 
@@ -983,19 +1067,25 @@ fn hand_over(reading: Reading, message: Message) -> Reading {
     None -> False
   }
   use <- bool.guard(handed, reading)
-  let after = fn() {
-    Reading(
-      ..reading,
-      next: Some(message.offset + 1),
-      ledger: ledger.hand_over(reading.ledger, message.offset, size(message)),
-      failures: 0,
-    )
-  }
-  let before = Reading(..reading, next: Some(message.offset))
+  let with_it = ledger.hand_over(reading.ledger, message.offset, size(message))
+  put_in_hand(reading.in_hand, ledger.unfinished(with_it))
   case exception.rescue(fn() { reading.consumer.on_message(message) }) {
-    Ok(Done) -> is_done(after(), message.offset)
-    Ok(Later) -> after()
-    Error(exception) -> interrupted(before, HandlerCrashed(exception))
+    Error(exception) ->
+      Reading(..reading, next: Some(message.offset))
+      |> interrupted(HandlerCrashed(exception))
+    Ok(next) -> {
+      let reading =
+        Reading(
+          ..reading,
+          next: Some(message.offset + 1),
+          ledger: with_it,
+          retry_ms: reading.consumer.retry_first_ms,
+        )
+      case next {
+        Done -> is_done(reading, message.offset)
+        Later -> reading
+      }
+    }
   }
 }
 
@@ -1014,10 +1104,7 @@ fn is_done(reading: Reading, offset: Int) -> Reading {
 
 fn reader_exited(reading: Reading, exit: process.ExitMessage) -> Reading {
   use <- bool.lazy_guard(exit.pid == reading.parent, fn() {
-    case reading.fetcher {
-      Some(fetcher) -> stop_process(fetcher, stopping_ms)
-      None -> Nil
-    }
+    stop_fetcher(reading)
     end(exit.reason)
   })
   use <- bool.guard(Some(exit.pid) != reading.fetcher, reading)

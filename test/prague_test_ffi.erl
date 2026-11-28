@@ -8,13 +8,10 @@
 -include_lib("kafka_protocol/include/kpro.hrl").
 
 as_admin(Port, Do) ->
-    {ok, Started} = application:ensure_all_started(brod),
     Config = #{sasl => {plain, <<"admin">>, <<"admin">>}, nolink => true, connect_timeout => 5000},
     {ok, Connection} = kpro:connect_any([{"localhost", Port}], Config),
     try Do(Connection)
-    after
-        ok = kpro:close_connection(Connection),
-        is_list(Started)
+    after kpro:close_connection(Connection)
     end.
 
 await_up(Port) ->
@@ -22,18 +19,16 @@ await_up(Port) ->
 
 await_up(Port, Tries) when Tries > 0 ->
     try
-        as_admin(Port, fun(C) -> {ok, {Host, At}} = kpro:discover_coordinator(C, group, <<"any">>, 2000), {Host, At} end)
-    of
-        {Host, At} when is_binary(Host), is_integer(At) -> nil
+        {ok, _} = as_admin(Port, fun(C) -> kpro:discover_coordinator(C, group, <<"any">>, 2000) end),
+        nil
     catch
-        Class:Reason when is_atom(Class), Reason =/= nil ->
+        _:_ ->
             timer:sleep(200),
             await_up(Port, Tries - 1)
     end.
 
 newest(Connection, Api) ->
-    {ok, {Oldest, Newest}} = kpro:get_api_vsn_range(Connection, Api),
-    true = Oldest =< Newest,
+    {ok, {_Oldest, Newest}} = kpro:get_api_vsn_range(Connection, Api),
     Newest.
 
 ask(Connection, Request) ->
@@ -56,8 +51,8 @@ allow(Port, User, Kind, Name) ->
         Creation = #{resource_type => Type, resource_name => Name, resource_pattern_type => 3,
                      principal => <<"User:", User/binary>>, host => <<"*">>, operation => 3, permission_type => 3},
         Request = kpro:make_request(create_acls, 1, #{creations => [Creation]}),
-        Answer = ask(C, Request),
-        true = is_map(Answer),
+        [Created] = kpro:find(creation_responses, ask(C, Request)),
+        no_error = kpro:find(error_code, Created),
         nil
     end).
 
@@ -78,7 +73,9 @@ delete_records(Port, Topic, Partition, Offset) ->
             topics => [#{topic => Topic, partitions => [#{partition => Partition, offset => Offset}]}],
             timeout => 5000
         }),
-        true = is_map(ask(C, Request)),
+        [Asked] = kpro:find(topics, ask(C, Request)),
+        [Deleted] = kpro:find(partitions, Asked),
+        no_error = kpro:find(error_code, Deleted),
         nil
     end).
 
@@ -126,18 +123,16 @@ committed(Port, Group) ->
                 {kpro:find(name, T), kpro:find(partition_index, P), kpro:find(committed_offset, P)}
              || T <- Topics, P <- kpro:find(partitions, T)
             ]);
-        {error, Reason} when is_atom(Reason); is_list(Reason); is_tuple(Reason) ->
+        {error, _} ->
             []
     end.
 
 fetched(Sends, Again) ->
-    {ok, Started} = application:ensure_all_started(brod),
-    true = is_list(Started),
     Server = spawn_link(fun() -> serve(Sends) end),
     Fetched =
-        case prague_fetcher:from({Server, <<"trains">>, 0}, 5, 1000, Again) of
-            {ok, Next, Messages} ->
-                {ok, {Next, [{Offset, Body} || {message, <<"trains">>, 0, Offset, {some, At}, <<"k">>, [], Body} <- Messages, is_integer(At)]}};
+        case prague_fetcher:fetch_from({Server, <<"trains">>, 0}, 5, 1000, Again) of
+            {fetched, Next, Messages} ->
+                {ok, {Next, [{Offset, Body} || {message, <<"trains">>, 0, Offset, {some, _At}, <<"k">>, [], Body} <- Messages]}};
             {failed, {unreadable, Why}} ->
                 {error, Why}
         end,
@@ -171,9 +166,8 @@ sent(transaction_end) ->
 
 batch(Attributes, Message) ->
     {Size, Encoded} = kpro_batch:encode(2, [Message], no_compression),
-    <<0:64, Length:32, Epoch:32, 2:8, Crc:32, 0:16, Rest/binary>> = iolist_to_binary(Encoded),
+    <<0:64, Length:32, Epoch:32, 2:8, _Crc:32, 0:16, Rest/binary>> = iolist_to_binary(Encoded),
     Size = Length + 12,
-    true = is_integer(Crc),
     Body = <<Attributes:16, Rest/binary>>,
     <<5:64, Length:32, Epoch:32, 2:8, (crc32cer:nif(Body)):32, Body/binary>>.
 
@@ -187,7 +181,7 @@ coordinator_of(Membership) ->
     first([P || P <- linked(Membership), initial(P) =:= {brod_group_coordinator, init, 1}]).
 
 first([]) -> {error, nil};
-first([Pid | More]) when is_list(More) -> {ok, Pid}.
+first([Pid | _]) -> {ok, Pid}.
 
 linked(Pid) ->
     case process_info(Pid, links) of
@@ -221,7 +215,7 @@ kill(Pid) ->
     Reference = monitor(process, Pid),
     exit(Pid, kill),
     receive
-        {'DOWN', Reference, process, Pid, Reason} when Reason =/= nil -> nil
+        {'DOWN', Reference, process, Pid, _} -> nil
     after 5000 -> erlang:error(still_there)
     end.
 
