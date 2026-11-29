@@ -474,8 +474,9 @@ fn start_membership(
   after: After,
 ) -> actor.StartResult(Nil) {
   let parent = process.self()
-  actor.new_with_initialiser(5000, fn(self) {
+  actor.new_with_initialiser(5000, fn(named) {
     process.trap_exits(True)
+    let self = process.new_subject()
     process.send(self, Join)
     actor.initialised(Membership(
       consumer:,
@@ -492,6 +493,7 @@ fn start_membership(
     ))
     |> actor.selecting(
       process.new_selector()
+      |> process.select(named)
       |> process.select(self)
       |> process.select_trapped_exits(Exited)
       |> process.select_record(

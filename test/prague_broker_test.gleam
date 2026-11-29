@@ -269,6 +269,41 @@ pub fn losing_the_group_is_news_test() {
   broker.placed(broker, group, topic, [#(0, 4)])
 }
 
+pub fn a_reader_left_behind_moves_no_place_test() {
+  use broker <- broker.with_broker
+  let topic = broker.topic(broker, 1)
+  let group = broker.group()
+  assert broker.write(broker, topic, 0, numbered("a", 2)) == 0
+  let inbox = broker.inbox()
+  let tries = broker.counter()
+  let stuck = process.new_subject()
+  let consumer =
+    broker.handling(broker, inbox, group, [topic], fn(message) {
+      use done <- prague.Later
+      process.send(inbox.dones, done)
+      case message.offset == 1 && broker.count(tries) == 1 {
+        True -> {
+          let go_on = process.new_subject()
+          process.send(stuck, #(process.self(), go_on))
+          process.receive_forever(go_on)
+        }
+        False -> Nil
+      }
+    })
+  let root = broker.start(inbox, consumer)
+  let #(reader, go_on) = broker.receive(stuck, "a handler that is stuck")
+  let assert [zero, _] = broker.dones(inbox, 2)
+  zero()
+  broker.kill([broker.membership(inbox)])
+  broker.finish(inbox, 2)
+  broker.placed(broker, group, topic, [#(0, 2)])
+  let ending = broker.ending(reader)
+  process.send(go_on, Nil)
+  assert broker.await(ending, "the reader to end") == process.Killed
+  broker.stop_tree(root)
+  broker.placed(broker, group, topic, [#(0, 2)])
+}
+
 pub fn a_supervisor_that_stops_leaves_the_group_test() {
   use broker <- broker.with_broker
   let topic = broker.topic(broker, 1)
