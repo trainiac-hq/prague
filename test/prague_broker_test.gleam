@@ -727,12 +727,29 @@ pub fn killing_every_connection_test() {
   assert surviving(broker, Committed, kill_connections) == 0
 }
 
-pub fn killing_before_it_is_committed_test() {
+pub fn killing_the_client_at_once_test() {
+  use broker <- broker.with_broker
+  assert surviving(broker, AtOnce, kill_client) == 0
+}
+
+pub fn killing_the_connection_at_once_test() {
+  use broker <- broker.with_broker
+  assert surviving(broker, AtOnce, kill_connection) == 0
+}
+
+pub fn killing_the_membership_at_once_test() {
+  use broker <- broker.with_broker
+  assert surviving(broker, AtOnce, kill_membership) <= 30
+}
+
+pub fn killing_the_coordinator_at_once_test() {
   use broker <- broker.with_broker
   assert surviving(broker, AtOnce, kill_coordinator) <= 30
-  assert surviving(broker, AtOnce, kill_client) == 0
+}
+
+pub fn killing_a_fetcher_at_once_test() {
+  use broker <- broker.with_broker
   assert surviving(broker, AtOnce, kill_fetcher) == 0
-  assert surviving(broker, AtOnce, kill_membership) <= 30
 }
 
 pub fn restarting_the_broker_test() {
