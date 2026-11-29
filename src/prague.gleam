@@ -380,7 +380,7 @@ fn count_in_hand(in_hand: InHand) -> Int
 fn stop_process(pid: Pid, within_ms: Int) -> Nil
 
 @external(erlang, "prague_ffi", "exit_as")
-fn end(reason: process.ExitReason) -> anything
+fn end(reason: process.ExitReason) -> never
 
 const settle_ms = 5000
 
