@@ -33,14 +33,16 @@ docker ps --all --filter label=prague-kafka-test \
   chmod 644 server.pem
 ) 2>/dev/null
 
-free() {
-  python3 -I -c 'import socket
-s = socket.socket()
-s.bind(("127.0.0.1", 0))
-print(s.getsockname()[1])'
-}
-clear=$(free)
-tls=$(free)
+read -r clear tls < <(
+  python3 -I -c 'import random, socket
+def free(port):
+    try:
+        socket.socket().bind(("127.0.0.1", port))
+        return True
+    except OSError:
+        return False
+print(*[port for port in random.sample(range(20000, 32000), 50) if free(port)][:2])'
+)
 
 people='org.apache.kafka.common.security.plain.PlainLoginModule required'
 people="$people user_admin=\"admin\" user_reader=\"reader\""
