@@ -1,7 +1,7 @@
 import gleam/dict.{type Dict}
 import gleam/list
 
-pub opaque type Ledger {
+pub type Ledger {
   Ledger(
     older: List(Int),
     newer: List(Int),
@@ -50,12 +50,4 @@ fn move_on(
         False -> move_on(Ledger(..ledger, older:, newer:), Ok(offset))
       }
   }
-}
-
-pub fn unfinished(ledger: Ledger) -> Int {
-  dict.size(ledger.unfinished)
-}
-
-pub fn bytes(ledger: Ledger) -> Int {
-  ledger.bytes
 }

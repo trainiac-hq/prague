@@ -845,7 +845,7 @@ fn handle_reader(
   signal: ReaderSignal,
 ) -> actor.Next(Reading, ReaderSignal) {
   let reading = read(reading, signal) |> fetch_more
-  let unfinished = ledger.unfinished(reading.ledger)
+  let unfinished = dict.size(reading.ledger.unfinished)
   put_in_hand(reading.in_hand, unfinished)
   let settled = reading.closing && { reading.late || unfinished == 0 }
   use <- bool.guard(!settled, actor.continue(reading))
@@ -900,7 +900,7 @@ fn fetch_more(reading: Reading) -> Reading {
 }
 
 fn over_backlog(reading: Reading) -> Bool {
-  ledger.bytes(reading.ledger) + reading.queued > reading.consumer.backlog
+  reading.ledger.bytes + reading.queued > reading.consumer.backlog
 }
 
 fn size(message: Message) -> Int {
@@ -989,7 +989,7 @@ fn hand_over(reading: Reading, message: Message) -> Reading {
   }
   use <- bool.guard(handed, reading)
   let with_it = ledger.hand_over(reading.ledger, message.offset, size(message))
-  put_in_hand(reading.in_hand, ledger.unfinished(with_it))
+  put_in_hand(reading.in_hand, dict.size(with_it.unfinished))
   case exception.rescue(fn() { reading.consumer.on_message(message) }) {
     Error(exception) ->
       Reading(..reading, next: Some(message.offset))

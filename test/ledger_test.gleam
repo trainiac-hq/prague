@@ -1,3 +1,4 @@
+import gleam/dict
 import gleam/list
 import prague/internal/ledger
 
@@ -37,24 +38,24 @@ pub fn more_come_while_some_are_not_done_test() {
   let ledger = ledger.hand_over(ledger, 3, 1)
   let #(ledger, moved) = ledger.finish(ledger, 3)
   assert moved == Error(Nil)
-  assert ledger.unfinished(ledger) == 1
+  assert dict.size(ledger.unfinished) == 1
   let #(ledger, moved) = ledger.finish(ledger, 1)
   assert moved == Ok(3)
-  assert ledger.unfinished(ledger) == 0
+  assert dict.size(ledger.unfinished) == 0
   let ledger = ledger.hand_over(ledger, 4, 1)
   let #(ledger, moved) = ledger.finish(ledger, 4)
   assert moved == Ok(4)
-  assert ledger.unfinished(ledger) == 0
+  assert dict.size(ledger.unfinished) == 0
 }
 
 pub fn what_is_not_done_is_so_large_test() {
   let ledger =
     ledger.new() |> ledger.hand_over(1, 100) |> ledger.hand_over(2, 30)
-  assert ledger.bytes(ledger) == 130
+  assert ledger.bytes == 130
   let ledger = ledger.finish(ledger, 1).0
-  assert ledger.bytes(ledger) == 30
+  assert ledger.bytes == 30
   let ledger = ledger.finish(ledger, 1).0
-  assert ledger.bytes(ledger) == 30
+  assert ledger.bytes == 30
   let ledger = ledger.finish(ledger, 2).0
-  assert ledger.bytes(ledger) == 0
+  assert ledger.bytes == 0
 }
