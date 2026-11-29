@@ -164,8 +164,7 @@ ended({abnormal, Reason}) ->
 ended(Reason) ->
     {lost, atom_to_binary(Reason)}.
 
-start_coordinator(Client, Group, Topics, SessionMs) ->
-    Session = max(SessionMs div 1000, 1),
+start_coordinator(Client, Group, Topics, Session) ->
     Heartbeat = max(Session div 9, 1),
     started(
         brod_group_coordinator:start_link(

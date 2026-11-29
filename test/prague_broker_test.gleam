@@ -27,7 +27,8 @@ pub fn reads_a_topic_once_and_in_order_test() {
       == 0
   })
   let inbox = broker.inbox()
-  let root = broker.start(broker.consumer(broker, inbox, group, [topic]))
+  let root =
+    broker.start_as_usual(broker.consumer(broker, inbox, group, [topic]))
   assert broker.next(inbox, "Connected") == prague.Connected
   assert broker.next(inbox, "Assigned")
     == prague.Assigned([

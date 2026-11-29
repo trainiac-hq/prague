@@ -15,6 +15,7 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import prague/internal/ledger.{type Ledger}
+import prague/internal/pace.{type Pace}
 
 pub opaque type Consumer {
   Consumer(
@@ -27,9 +28,6 @@ pub opaque type Consumer {
     on_event: fn(Event) -> Nil,
     backlog: Int,
     security: Security,
-    retry_first_ms: Int,
-    retry_longest_ms: Int,
-    session_ms: Int,
   )
 }
 
@@ -55,9 +53,6 @@ pub fn consumer(
     on_event:,
     backlog: 8_000_000,
     security: Tls(SystemCertificates),
-    retry_first_ms: 1000,
-    retry_longest_ms: 60_000,
-    session_ms: 45_000,
   )
 }
 
@@ -86,26 +81,6 @@ pub type Security {
 pub type Trust {
   SystemCertificates
   CertificateFile(path: String)
-}
-
-pub fn reconnect(
-  consumer: Consumer,
-  first_ms first_ms: Int,
-  longest_ms longest_ms: Int,
-) -> Consumer {
-  let first_ms = int.max(first_ms, 1)
-  Consumer(
-    ..consumer,
-    retry_first_ms: first_ms,
-    retry_longest_ms: int.max(longest_ms, first_ms),
-  )
-}
-
-pub fn session_timeout(
-  consumer: Consumer,
-  milliseconds milliseconds: Int,
-) -> Consumer {
-  Consumer(..consumer, session_ms: milliseconds)
 }
 
 pub type Message {
@@ -160,11 +135,21 @@ pub type Stopped {
 pub fn supervised(
   consumer: Consumer,
 ) -> supervision.ChildSpecification(supervisor.Supervisor) {
+  supervised_at(consumer, pace.usual)
+}
+
+@internal
+pub fn supervised_at(
+  consumer: Consumer,
+  pace: Pace,
+) -> supervision.ChildSpecification(supervisor.Supervisor) {
   supervisor.new(supervisor.RestForOne)
   |> supervisor.restart_tolerance(intensity: 5, period: 60)
-  |> supervisor.add(supervision.worker(fn() { start_connection(consumer) }))
   |> supervisor.add(
-    supervision.worker(fn() { start_membership(consumer) })
+    supervision.worker(fn() { start_connection(consumer, pace) }),
+  )
+  |> supervisor.add(
+    supervision.worker(fn() { start_membership(consumer, pace) })
     |> supervision.timeout(
       ms: settle_ms + overdue_ms + leaving_ms + stopping_ms,
     ),
@@ -237,7 +222,7 @@ fn start_coordinator(
   client: Name(Dynamic),
   group: String,
   topics: List(String),
-  session_ms: Int,
+  session_seconds: Int,
 ) -> Result(Pid, String)
 
 type Word {
@@ -311,6 +296,7 @@ const overdue_ms = 1000
 type Link {
   Link(
     consumer: Consumer,
+    pace: Pace,
     connection: Connection,
     self: Subject(LinkSignal),
     parent: Pid,
@@ -334,20 +320,21 @@ fn link_name(consumer: Consumer) -> Name(LinkSignal) {
   derived(consumer.name, "_connection")
 }
 
-fn start_connection(consumer: Consumer) -> actor.StartResult(Nil) {
+fn start_connection(consumer: Consumer, pace: Pace) -> actor.StartResult(Nil) {
   let parent = process.self()
   actor.new_with_initialiser(5000, fn(self) {
     process.trap_exits(True)
     process.send(self, Connect)
     actor.initialised(Link(
       consumer:,
+      pace:,
       connection: connection_of(consumer),
       self:,
       parent:,
       checker: None,
       client: None,
       awaited: False,
-      retry_ms: consumer.retry_first_ms,
+      retry_ms: pace.retry_first_ms,
       retired: False,
     ))
     |> actor.selecting(
@@ -403,7 +390,7 @@ fn connect(link: Link, checked: Result(Nil, Problem)) -> Link {
     Error(problem) -> disconnected(link, problem)
     Ok(client) -> {
       link.consumer.on_event(Connected)
-      let retry_ms = link.consumer.retry_first_ms
+      let retry_ms = link.pace.retry_first_ms
       announce(Link(..link, client: Some(client), retry_ms:))
     }
   }
@@ -418,11 +405,11 @@ fn announce(link: Link) -> Link {
 fn disconnected(link: Link, problem: Problem) -> Link {
   process.send_after(link.self, link.retry_ms, Connect)
   link.consumer.on_event(Disconnected(problem, retry_in_ms: link.retry_ms))
-  Link(..link, retry_ms: doubled(link.retry_ms, link.consumer))
+  Link(..link, retry_ms: doubled(link.retry_ms, link.pace))
 }
 
-fn doubled(retry_ms: Int, consumer: Consumer) -> Int {
-  int.min(retry_ms * 2, consumer.retry_longest_ms)
+fn doubled(retry_ms: Int, pace: Pace) -> Int {
+  int.min(retry_ms * 2, pace.retry_longest_ms)
 }
 
 fn link_exited(link: Link, exit: process.ExitMessage) -> Link {
@@ -448,6 +435,7 @@ fn stop_client(link: Link) -> Nil {
 type Membership {
   Membership(
     consumer: Consumer,
+    pace: Pace,
     connection: Connection,
     self: Subject(Signal),
     parent: Pid,
@@ -489,13 +477,14 @@ pub opaque type Signal {
   Exited(process.ExitMessage)
 }
 
-fn start_membership(consumer: Consumer) -> actor.StartResult(Nil) {
+fn start_membership(consumer: Consumer, pace: Pace) -> actor.StartResult(Nil) {
   let parent = process.self()
   actor.new_with_initialiser(5000, fn(self) {
     process.trap_exits(True)
     process.send(self, Join)
     actor.initialised(Membership(
       consumer:,
+      pace:,
       connection: connection_of(consumer),
       self:,
       parent:,
@@ -503,7 +492,7 @@ fn start_membership(consumer: Consumer) -> actor.StartResult(Nil) {
       generation: 0,
       readers: dict.new(),
       settling: None,
-      retry_ms: consumer.retry_first_ms,
+      retry_ms: pace.retry_first_ms,
       stopped: False,
     ))
     |> actor.selecting(
@@ -575,7 +564,7 @@ fn join(membership: Membership) -> Membership {
       client_name(consumer),
       consumer.group,
       consumer.topics,
-      consumer.session_ms,
+      membership.pace.session_seconds,
     )
   {
     Ok(coordinator) -> Membership(..membership, coordinator: Some(coordinator))
@@ -588,7 +577,7 @@ fn rejoin_later(membership: Membership, problem: Problem) -> Membership {
   let retry_ms = membership.retry_ms
   process.send_after(membership.self, retry_ms, Join)
   membership.consumer.on_event(Disconnected(problem, retry_in_ms: retry_ms))
-  Membership(..membership, retry_ms: doubled(retry_ms, membership.consumer))
+  Membership(..membership, retry_ms: doubled(retry_ms, membership.pace))
 }
 
 fn assigned(
@@ -611,7 +600,7 @@ fn assigned(
     ..membership,
     generation:,
     readers: dict.from_list(readers),
-    retry_ms: membership.consumer.retry_first_ms,
+    retry_ms: membership.pace.retry_first_ms,
   )
 }
 
@@ -757,6 +746,7 @@ fn coordinator_ended(membership: Membership, problem: Problem) -> Membership {
 type Reading {
   Reading(
     consumer: Consumer,
+    pace: Pace,
     connection: Connection,
     topic: String,
     partition: Int,
@@ -798,6 +788,7 @@ fn start_reader(
     process.send(self, Begin)
     actor.initialised(Reading(
       consumer: membership.consumer,
+      pace: membership.pace,
       connection: membership.connection,
       topic: partition.topic,
       partition: partition.number,
@@ -812,7 +803,7 @@ fn start_reader(
       queued: 0,
       ledger: ledger.new(),
       in_hand:,
-      retry_ms: membership.consumer.retry_first_ms,
+      retry_ms: membership.pace.retry_first_ms,
       closing: False,
       late: False,
     ))
@@ -921,7 +912,7 @@ fn interrupted(reading: Reading, problem: Problem) -> Reading {
     retry_in_ms: retry_ms,
   ))
   process.send_after(reading.self, retry_ms, Begin)
-  Reading(..reading, retry_ms: doubled(retry_ms, reading.consumer))
+  Reading(..reading, retry_ms: doubled(retry_ms, reading.pace))
   |> stop_fetching
 }
 
@@ -987,7 +978,7 @@ fn hand_over(reading: Reading, message: Message) -> Reading {
         ..reading,
         next: Some(message.offset + 1),
         ledger: with_it,
-        retry_ms: reading.consumer.retry_first_ms,
+        retry_ms: reading.pace.retry_first_ms,
       )
   }
 }

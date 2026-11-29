@@ -23,7 +23,6 @@ fn of_nowhere(inbox: Inbox) -> Consumer {
     },
     on_event: process.send(inbox.events, _),
   )
-  |> prague.reconnect(first_ms: 50, longest_ms: 200)
 }
 
 pub fn servers_that_cannot_be_reached_test() {
@@ -31,18 +30,29 @@ pub fn servers_that_cannot_be_reached_test() {
   let consumer = of_nowhere(inbox)
   let root = broker.start(consumer)
   let delays =
-    list.map([50, 100, 200, 200], fn(expected) {
+    list.map([100, 200, 400, 800, 1000], fn(expected) {
       let assert prague.Disconnected(problem, retry_in_ms:) =
         broker.next(inbox, "Disconnected")
       assert problem
         == prague.Unreachable([#(Server("localhost", 1), "econnrefused")])
       #(expected, retry_in_ms)
     })
-  assert delays == [#(50, 50), #(100, 100), #(200, 200), #(200, 200)]
+  assert delays
+    == [#(100, 100), #(200, 200), #(400, 400), #(800, 800), #(1000, 1000)]
   assert process.is_alive(root)
   assert prague.stop(inbox.name) == prague.Left(unfinished: 0)
   assert broker.stop_tree(root) == "shutdown"
   assert prague.stop(inbox.name) == prague.NotRunning
+}
+
+pub fn it_tries_again_in_a_second_test() {
+  let inbox = broker.inbox()
+  let root = broker.start_as_usual(of_nowhere(inbox))
+  let assert prague.Disconnected(problem, retry_in_ms: 1000) =
+    broker.next(inbox, "Disconnected")
+  assert problem
+    == prague.Unreachable([#(Server("localhost", 1), "econnrefused")])
+  assert broker.stop_tree(root) == "shutdown"
 }
 
 pub fn a_printed_consumer_does_not_say_its_password_test() {

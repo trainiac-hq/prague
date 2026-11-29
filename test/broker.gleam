@@ -6,8 +6,10 @@ import gleam/erlang/process.{type Pid, type Subject}
 import gleam/int
 import gleam/list
 import gleam/otp/static_supervisor as supervisor
+import gleam/otp/supervision
 import gleam/string
 import prague.{type Consumer, type Event, type Message}
+import prague/internal/pace.{Pace}
 
 pub type Broker {
   Broker(port: Int, tls_port: Int, authority: String, container: String)
@@ -338,14 +340,25 @@ fn reading(
     on_message:,
     on_event: process.send(inbox.events, _),
   )
-  |> prague.session_timeout(milliseconds: 3000)
-  |> prague.reconnect(first_ms: 100, longest_ms: 1000)
 }
 
+const quick =
+  Pace(retry_first_ms: 100, retry_longest_ms: 1000, session_seconds: 3)
+
 pub fn start(consumer: Consumer) -> Pid {
+  start_child(prague.supervised_at(consumer, quick))
+}
+
+pub fn start_as_usual(consumer: Consumer) -> Pid {
+  start_child(prague.supervised(consumer))
+}
+
+fn start_child(
+  child: supervision.ChildSpecification(supervisor.Supervisor),
+) -> Pid {
   let assert Ok(root) =
     supervisor.new(supervisor.OneForOne)
-    |> supervisor.add(prague.supervised(consumer))
+    |> supervisor.add(child)
     |> supervisor.start
   root.pid
 }
