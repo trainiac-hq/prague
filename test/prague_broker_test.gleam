@@ -334,13 +334,12 @@ fn reading_waits(broker: Broker, write: fn(String) -> Int) -> Nil {
     patient(broker, inbox, group, topic)
     |> prague.backlog(bytes: 500_000)
   let root = broker.start(consumer)
-  let some = broker.messages_until_quiet(inbox, 1500)
-  assert list.length(some) >= 2
-  assert list.length(some) <= 8
-  list.each(some, prague.done(inbox.name, _))
-  let rest =
-    broker.until_done(inbox, 14 - list.length(some), prague.done(inbox.name, _))
-  assert list.length(rest) == 14 - list.length(some)
+  let two = broker.messages(inbox, 2)
+  assert list.length(two) == 2
+  assert broker.nothing_more(inbox, 1500)
+  list.each(two, prague.done(inbox.name, _))
+  let rest = broker.until_done(inbox, 12, prague.done(inbox.name, _))
+  assert list.length(rest) == 12
   assert broker.places(broker, group, topic, [#(0, 14)]) == [#(0, 14)]
   assert broker.stop_tree(root) == "shutdown"
 }
