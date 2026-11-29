@@ -7,6 +7,7 @@ import prague.{type Consumer, Server}
 
 pub fn main() -> Nil {
   broker.quiet()
+  broker.prepare()
   gleeunit.main()
 }
 
@@ -23,38 +24,33 @@ fn of_nowhere(inbox: Inbox) -> Consumer {
       process.send(inbox.messages, message)
       prague.Done
     },
-    on_event: process.send(inbox.events, _),
+    on_event: broker.hear(inbox, _),
   )
+}
+
+fn unreachable(retry_in_ms: Int) -> prague.Event {
+  prague.Unreachable([#(Server("localhost", 1), "econnrefused")])
+  |> prague.Disconnected(retry_in_ms:)
 }
 
 pub fn servers_that_cannot_be_reached_test() {
   let inbox = broker.inbox()
-  let consumer = of_nowhere(inbox)
-  let root = broker.start(consumer)
-  let delays =
-    list.map([100, 200, 400, 800, 1000], fn(expected) {
-      let assert prague.Disconnected(problem, retry_in_ms:) =
-        broker.next(inbox, "Disconnected")
-      assert problem
-        == prague.Unreachable([#(Server("localhost", 1), "econnrefused")])
-      #(expected, retry_in_ms)
-    })
-  assert delays
-    == [#(100, 100), #(200, 200), #(400, 400), #(800, 800), #(1000, 1000)]
-  assert process.is_alive(root)
+  let root = broker.start(inbox, of_nowhere(inbox))
+  list.each([1000, 2000, 4000, 8000, 16_000, 32_000, 60_000, 60_000], fn(ms) {
+    assert broker.next(inbox.connection, "Disconnected") == unreachable(ms)
+    broker.ring(inbox, ms)
+  })
   assert prague.stop(inbox.name) == prague.Left(unfinished: 0)
-  assert broker.stop_tree(root) == "shutdown"
+  broker.stop_tree(root)
   assert prague.stop(inbox.name) == prague.NotRunning
 }
 
-pub fn it_tries_again_in_a_second_test() {
+pub fn it_tries_again_by_itself_test() {
   let inbox = broker.inbox()
   let root = broker.start_as_usual(of_nowhere(inbox))
-  let assert prague.Disconnected(problem, retry_in_ms: 1000) =
-    broker.next(inbox, "Disconnected")
-  assert problem
-    == prague.Unreachable([#(Server("localhost", 1), "econnrefused")])
-  assert broker.stop_tree(root) == "shutdown"
+  assert broker.next(inbox.connection, "Disconnected") == unreachable(1000)
+  assert broker.next(inbox.connection, "Disconnected") == unreachable(2000)
+  broker.stop_tree(root)
 }
 
 pub fn a_printed_consumer_does_not_say_its_password_test() {
@@ -66,6 +62,7 @@ pub fn a_printed_consumer_does_not_say_its_password_test() {
 
 type Sent {
   Nothing
+  Part
   Message
   TransactionEnd
 }
@@ -81,6 +78,7 @@ pub fn no_message_is_passed_over_test() {
   assert fetched([Message], 2) == five
   assert fetched([Nothing, Message], 2) == five
   assert fetched([Nothing, Nothing, Message], 2) == five
+  assert fetched([Part, Message], 2) == five
   assert fetched([Nothing, Nothing, Nothing], 2)
     == Error("nothing is sent from offset 5, and there's more")
   assert fetched([TransactionEnd], 2) == Ok(#(6, []))

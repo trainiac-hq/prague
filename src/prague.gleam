@@ -15,7 +15,6 @@ import gleam/otp/supervision
 import gleam/result
 import gleam/string
 import prague/internal/ledger.{type Ledger}
-import prague/internal/pace.{type Pace}
 
 pub type Consumer {
   Consumer(
@@ -102,24 +101,30 @@ pub type Stopped {
 pub fn supervised(
   consumer: Consumer,
 ) -> supervision.ChildSpecification(supervisor.Supervisor) {
-  supervised_at(consumer, pace.usual)
+  let ms = settle_ms + overdue_ms + leaving_ms + stopping_ms
+  supervised_with(consumer, run_after, stop_within_ms: ms)
 }
 
+type After =
+  fn(Int, fn() -> Nil) -> Nil
+
+@external(erlang, "prague_ffi", "run_after")
+fn run_after(ms: Int, run: fn() -> Nil) -> Nil
+
 @internal
-pub fn supervised_at(
+pub fn supervised_with(
   consumer: Consumer,
-  pace: Pace,
+  after: After,
+  stop_within_ms ms: Int,
 ) -> supervision.ChildSpecification(supervisor.Supervisor) {
   supervisor.new(supervisor.RestForOne)
   |> supervisor.restart_tolerance(intensity: 5, period: 60)
   |> supervisor.add(
-    supervision.worker(fn() { start_connection(consumer, pace) }),
+    supervision.worker(fn() { start_connection(consumer, after) }),
   )
   |> supervisor.add(
-    supervision.worker(fn() { start_membership(consumer, pace) })
-    |> supervision.timeout(
-      ms: settle_ms + overdue_ms + leaving_ms + stopping_ms,
-    ),
+    supervision.worker(fn() { start_membership(consumer, after) })
+    |> supervision.timeout(ms:),
   )
   |> supervisor.supervised
 }
@@ -189,7 +194,6 @@ fn start_coordinator(
   client: Name(Dynamic),
   group: String,
   topics: List(String),
-  session_seconds: Int,
 ) -> Result(Pid, String)
 
 type Word {
@@ -215,7 +219,7 @@ fn ack(
 ) -> Nil
 
 @external(erlang, "prague_ffi", "leave")
-fn leave(coordinator: Pid, within_ms: Int) -> Bool
+fn leave(coordinator: Pid, within_ms: Int, after: After) -> Bool
 
 @external(erlang, "prague_fetcher", "start")
 fn start_fetcher(
@@ -223,6 +227,7 @@ fn start_fetcher(
   topic: String,
   partition: Int,
   bytes_at_once: Int,
+  after: After,
   tell: fn(Answer) -> Nil,
 ) -> Pid
 
@@ -247,10 +252,17 @@ fn put_in_hand(in_hand: InHand, messages: Int) -> Nil
 fn count_in_hand(in_hand: InHand) -> Int
 
 @external(erlang, "prague_ffi", "stop")
-fn stop_process(pid: Pid, within_ms: Int) -> Nil
+fn stop_process(pid: Pid, within_ms: Int, after: After) -> Nil
+
+@external(erlang, "prague_ffi", "kill")
+fn kill(pid: Pid) -> Nil
 
 @external(erlang, "prague_ffi", "exit_as")
 fn end(reason: process.ExitReason) -> never
+
+const retry_first_ms = 1000
+
+const retry_longest_ms = 60_000
 
 const settle_ms = 5000
 
@@ -260,10 +272,19 @@ const stopping_ms = 2000
 
 const overdue_ms = 1000
 
+fn send_after(
+  after: After,
+  ms: Int,
+  subject: Subject(signal),
+  signal: signal,
+) -> Nil {
+  after(ms, fn() { process.send(subject, signal) })
+}
+
 type Link {
   Link(
     consumer: Consumer,
-    pace: Pace,
+    after: After,
     connection: Connection,
     self: Subject(LinkSignal),
     parent: Pid,
@@ -287,21 +308,24 @@ fn link_name(consumer: Consumer) -> Name(LinkSignal) {
   derived(consumer.name, "_connection")
 }
 
-fn start_connection(consumer: Consumer, pace: Pace) -> actor.StartResult(Nil) {
+fn start_connection(
+  consumer: Consumer,
+  after: After,
+) -> actor.StartResult(Nil) {
   let parent = process.self()
   actor.new_with_initialiser(5000, fn(self) {
     process.trap_exits(True)
     process.send(self, Connect)
     actor.initialised(Link(
       consumer:,
-      pace:,
+      after:,
       connection: connection_of(consumer),
       self:,
       parent:,
       checker: None,
       client: None,
       awaited: False,
-      retry_ms: pace.retry_first_ms,
+      retry_ms: retry_first_ms,
       retired: False,
     ))
     |> actor.selecting(
@@ -357,8 +381,7 @@ fn connect(link: Link, checked: Result(Nil, Problem)) -> Link {
     Error(problem) -> disconnected(link, problem)
     Ok(client) -> {
       link.consumer.on_event(Connected)
-      let retry_ms = link.pace.retry_first_ms
-      announce(Link(..link, client: Some(client), retry_ms:))
+      announce(Link(..link, client: Some(client), retry_ms: retry_first_ms))
     }
   }
 }
@@ -370,13 +393,13 @@ fn announce(link: Link) -> Link {
 }
 
 fn disconnected(link: Link, problem: Problem) -> Link {
-  process.send_after(link.self, link.retry_ms, Connect)
+  send_after(link.after, link.retry_ms, link.self, Connect)
   link.consumer.on_event(Disconnected(problem, retry_in_ms: link.retry_ms))
-  Link(..link, retry_ms: doubled(link.retry_ms, link.pace))
+  Link(..link, retry_ms: doubled(link.retry_ms))
 }
 
-fn doubled(retry_ms: Int, pace: Pace) -> Int {
-  int.min(retry_ms * 2, pace.retry_longest_ms)
+fn doubled(retry_ms: Int) -> Int {
+  int.min(retry_ms * 2, retry_longest_ms)
 }
 
 fn link_exited(link: Link, exit: process.ExitMessage) -> Link {
@@ -394,7 +417,7 @@ fn link_exited(link: Link, exit: process.ExitMessage) -> Link {
 
 fn stop_client(link: Link) -> Nil {
   case link.client {
-    Some(client) -> stop_process(client, stopping_ms)
+    Some(client) -> stop_process(client, stopping_ms, link.after)
     None -> Nil
   }
 }
@@ -402,7 +425,7 @@ fn stop_client(link: Link) -> Nil {
 type Membership {
   Membership(
     consumer: Consumer,
-    pace: Pace,
+    after: After,
     connection: Connection,
     self: Subject(Signal),
     parent: Pid,
@@ -444,14 +467,17 @@ pub opaque type Signal {
   Exited(process.ExitMessage)
 }
 
-fn start_membership(consumer: Consumer, pace: Pace) -> actor.StartResult(Nil) {
+fn start_membership(
+  consumer: Consumer,
+  after: After,
+) -> actor.StartResult(Nil) {
   let parent = process.self()
   actor.new_with_initialiser(5000, fn(self) {
     process.trap_exits(True)
     process.send(self, Join)
     actor.initialised(Membership(
       consumer:,
-      pace:,
+      after:,
       connection: connection_of(consumer),
       self:,
       parent:,
@@ -459,7 +485,7 @@ fn start_membership(consumer: Consumer, pace: Pace) -> actor.StartResult(Nil) {
       generation: 0,
       readers: dict.new(),
       settling: None,
-      retry_ms: pace.retry_first_ms,
+      retry_ms: retry_first_ms,
       stopped: False,
     ))
     |> actor.selecting(
@@ -527,12 +553,7 @@ fn join(membership: Membership) -> Membership {
   use <- bool.guard(membership.stopped || joined, membership)
   let consumer = membership.consumer
   case
-    start_coordinator(
-      client_name(consumer),
-      consumer.group,
-      consumer.topics,
-      membership.pace.session_seconds,
-    )
+    start_coordinator(client_name(consumer), consumer.group, consumer.topics)
   {
     Ok(coordinator) -> Membership(..membership, coordinator: Some(coordinator))
     Error(why) -> rejoin_later(membership, Lost(why))
@@ -542,9 +563,9 @@ fn join(membership: Membership) -> Membership {
 fn rejoin_later(membership: Membership, problem: Problem) -> Membership {
   use <- bool.guard(membership.stopped, membership)
   let retry_ms = membership.retry_ms
-  process.send_after(membership.self, retry_ms, Join)
+  send_after(membership.after, retry_ms, membership.self, Join)
   membership.consumer.on_event(Disconnected(problem, retry_in_ms: retry_ms))
-  Membership(..membership, retry_ms: doubled(retry_ms, membership.pace))
+  Membership(..membership, retry_ms: doubled(retry_ms))
 }
 
 fn assigned(
@@ -567,7 +588,7 @@ fn assigned(
     ..membership,
     generation:,
     readers: dict.from_list(readers),
-    retry_ms: membership.pace.retry_first_ms,
+    retry_ms: retry_first_ms,
   )
 }
 
@@ -593,12 +614,14 @@ fn settle(
 
 fn close_readers(membership: Membership) -> Settling {
   let settling = new_settling()
+  use <- bool.guard(dict.is_empty(membership.readers), settling)
   list.each(dict.values(membership.readers), fn(reader) {
     process.send(reader.subject, Close)
   })
-  process.send_after(
-    membership.self,
+  send_after(
+    membership.after,
     settle_ms + overdue_ms,
+    membership.self,
     Overdue(settling.wait),
   )
   settling
@@ -630,7 +653,7 @@ fn overdue(membership: Membership, wait: Reference) -> Membership {
     None -> membership
     Some(settling) -> {
       use <- bool.guard(settling.wait != wait, membership)
-      release(membership, settling, within_ms: 0)
+      release(membership, settling, kill)
     }
   }
 }
@@ -638,14 +661,14 @@ fn overdue(membership: Membership, wait: Reference) -> Membership {
 fn release(
   membership: Membership,
   settling: Settling,
-  within_ms within_ms: Int,
+  end_reader: fn(Pid) -> Nil,
 ) -> Membership {
   let unfinished =
     list.fold(
       dict.values(membership.readers),
       settling.unfinished,
       fn(sum, reader) {
-        stop_process(reader.pid, within_ms)
+        end_reader(reader.pid)
         sum + count_in_hand(reader.in_hand)
       },
     )
@@ -677,7 +700,7 @@ fn leave_group(membership: Membership, unfinished: Int) -> Stopped {
   case membership.coordinator {
     None -> Left(unfinished)
     Some(coordinator) ->
-      case leave(coordinator, leaving_ms) {
+      case leave(coordinator, leaving_ms, membership.after) {
         True -> Left(unfinished)
         False -> Abandoned(unfinished)
       }
@@ -705,7 +728,7 @@ fn coordinator_ended(membership: Membership, problem: Problem) -> Membership {
     True -> membership
     False ->
       option.lazy_unwrap(membership.settling, new_settling)
-      |> release(membership, _, within_ms: stopping_ms)
+      |> release(membership, _, stop_process(_, stopping_ms, membership.after))
   }
   |> rejoin_later(problem)
 }
@@ -713,7 +736,7 @@ fn coordinator_ended(membership: Membership, problem: Problem) -> Membership {
 type Reading {
   Reading(
     consumer: Consumer,
-    pace: Pace,
+    after: After,
     connection: Connection,
     topic: String,
     partition: Int,
@@ -755,7 +778,7 @@ fn start_reader(
     process.send(self, Begin)
     actor.initialised(Reading(
       consumer: membership.consumer,
-      pace: membership.pace,
+      after: membership.after,
       connection: membership.connection,
       topic: partition.topic,
       partition: partition.number,
@@ -770,7 +793,7 @@ fn start_reader(
       queued: 0,
       ledger: ledger.new(),
       in_hand:,
-      retry_ms: membership.pace.retry_first_ms,
+      retry_ms: retry_first_ms,
       closing: False,
       late: False,
     ))
@@ -806,7 +829,7 @@ fn read(reading: Reading, signal: ReaderSignal) -> Reading {
     Work -> work(reading)
     IsDone(offset:) -> is_done(reading, offset)
     Close -> {
-      process.send_after(reading.self, settle_ms, TooLate)
+      send_after(reading.after, settle_ms, reading.self, TooLate)
       Reading(..stop_fetching(reading), closing: True)
     }
     TooLate -> Reading(..reading, late: True)
@@ -824,6 +847,7 @@ fn begin(reading: Reading) -> Reading {
       reading.topic,
       reading.partition,
       bytes_at_once(reading.consumer.backlog_bytes),
+      reading.after,
       fn(answer) { process.send(self, Answered(by: process.self(), answer:)) },
     )
   Reading(..reading, fetcher: Some(fetcher), ahead: reading.next)
@@ -864,7 +888,7 @@ fn stop_fetching(reading: Reading) -> Reading {
 
 fn stop_fetcher(reading: Reading) -> Nil {
   case reading.fetcher {
-    Some(fetcher) -> stop_process(fetcher, stopping_ms)
+    Some(fetcher) -> kill(fetcher)
     None -> Nil
   }
 }
@@ -878,8 +902,8 @@ fn interrupted(reading: Reading, problem: Problem) -> Reading {
     problem:,
     retry_in_ms: retry_ms,
   ))
-  process.send_after(reading.self, retry_ms, Begin)
-  Reading(..reading, retry_ms: doubled(retry_ms, reading.pace))
+  send_after(reading.after, retry_ms, reading.self, Begin)
+  Reading(..reading, retry_ms: doubled(retry_ms))
   |> stop_fetching
 }
 
@@ -945,7 +969,7 @@ fn hand_over(reading: Reading, message: Message) -> Reading {
         ..reading,
         next: Some(message.offset + 1),
         ledger: with_it,
-        retry_ms: reading.pace.retry_first_ms,
+        retry_ms: retry_first_ms,
       )
   }
 }

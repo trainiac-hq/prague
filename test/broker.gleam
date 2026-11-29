@@ -1,15 +1,14 @@
 import envoy
-import exception
 import gleam/bit_array
 import gleam/bool
-import gleam/erlang/process.{type Pid, type Subject}
+import gleam/erlang/atom
+import gleam/erlang/process.{type Pid, type Selector, type Subject}
 import gleam/int
 import gleam/list
 import gleam/otp/static_supervisor as supervisor
 import gleam/otp/supervision
 import gleam/string
 import prague.{type Consumer, type Event, type Message, Consumer}
-import prague/internal/pace.{Pace}
 
 pub type Broker {
   Broker(port: Int, tls_port: Int, authority: String, container: String)
@@ -32,15 +31,54 @@ fn setting(name: String) -> String {
   value
 }
 
-pub type Kind {
-  Topic
-  Group
+const patience_ms = 40_000
+
+const an_hour_ms = 3_600_000
+
+pub fn await(selector: Selector(a), what: String) -> a {
+  let assert Ok(came) = process.selector_receive(selector, patience_ms)
+    as { "waited for " <> what }
+  came
+}
+
+pub fn receive(subject: Subject(a), what: String) -> a {
+  process.new_selector() |> process.select(subject) |> await(what)
+}
+
+pub fn rest(subject: Subject(a)) -> List(a) {
+  case process.receive(subject, 0) {
+    Ok(one) -> [one, ..rest(subject)]
+    Error(Nil) -> []
+  }
+}
+
+pub fn meanwhile(run: fn() -> a) -> Selector(a) {
+  let ran = process.new_subject()
+  let helper = process.spawn_unlinked(fn() { process.send(ran, run()) })
+  process.new_selector()
+  |> process.select(ran)
+  |> process.select_specific_monitor(process.monitor(helper), fn(down) {
+    panic as { "it crashed: " <> string.inspect(down) }
+  })
+}
+
+fn within(what: String, run: fn() -> a) -> a {
+  meanwhile(run) |> await(what)
 }
 
 pub type Codec {
   Plain
   Gzip
   Zstd
+}
+
+pub type Written {
+  Written(
+    at_ms: Int,
+    key: BitArray,
+    headers: List(#(String, BitArray)),
+    body: BitArray,
+  )
 }
 
 @external(erlang, "prague_test_ffi", "create_topic")
@@ -51,8 +89,8 @@ fn create_topic_on(
   settings: List(#(String, String)),
 ) -> Nil
 
-@external(erlang, "prague_test_ffi", "allow")
-fn allow_on(port: Int, user: String, kind: Kind, name: String) -> Nil
+@external(erlang, "prague_test_ffi", "prepare")
+fn prepare_on(port: Int) -> Nil
 
 @external(erlang, "prague_test_ffi", "delete_records")
 fn delete_records_on(
@@ -67,121 +105,100 @@ fn produce_on(
   port: Int,
   topic: String,
   partition: Int,
-  messages: List(#(BitArray, List(#(String, BitArray)), BitArray)),
+  messages: List(Written),
   codec: Codec,
 ) -> Int
 
-@external(erlang, "prague_test_ffi", "committed")
-fn committed_on(port: Int, group: String) -> List(#(String, Int, Int))
+@external(erlang, "prague_test_ffi", "commits")
+fn commits_on(
+  port: Int,
+  group: String,
+  topic: String,
+  wanted: List(#(Int, Int)),
+) -> List(#(Int, Int))
 
 @external(erlang, "prague_test_ffi", "members")
-fn members_on(port: Int, group: String) -> Int
+fn members_on(port: Int, group: String) -> List(String)
 
-@external(erlang, "prague_test_ffi", "system_time_ms")
-pub fn now_ms() -> Int
+@external(erlang, "prague_test_ffi", "expel")
+fn expel_on(port: Int, group: String, member: String) -> Nil
 
-@external(erlang, "prague_test_ffi", "stop_tree")
-pub fn stop_tree(pid: Pid) -> String
-
-@external(erlang, "prague_test_ffi", "kill")
-pub fn kill(pid: Pid) -> Nil
-
-@external(erlang, "prague_test_ffi", "atoms")
-pub fn atoms() -> Int
-
-@external(erlang, "erlang", "external_size")
-pub fn size(done: fn() -> Nil) -> Int
-
-@external(erlang, "prague_test_ffi", "named")
-fn find_named(name: process.Name(message), suffix: String) -> Result(Pid, Nil)
-
-pub fn named(name: process.Name(message), suffix: String) -> Pid {
-  named_by(name, suffix, now_ms() + 10_000)
-}
-
-fn named_by(name: process.Name(message), suffix: String, until: Int) -> Pid {
-  case find_named(name, suffix) {
-    Ok(pid) -> pid
-    Error(Nil) -> {
-      assert now_ms() < until as { "nobody is called " <> suffix }
-      process.sleep(20)
-      named_by(name, suffix, until)
-    }
-  }
-}
-
-@external(erlang, "prague_test_ffi", "coordinator_of")
-pub fn coordinator_of(membership: Pid) -> Result(Pid, Nil)
-
-@external(erlang, "prague_test_ffi", "readers_of")
-pub fn readers_of(membership: Pid) -> List(Pid)
-
-@external(erlang, "prague_test_ffi", "fetcher_of")
-pub fn fetcher_of(reader: Pid) -> Result(Pid, Nil)
-
-@external(erlang, "prague_test_ffi", "connections_below")
-pub fn connections_below(membership: Pid) -> List(Pid)
-
-pub fn paused(broker: Broker, run: fn() -> Nil) -> Nil {
-  let said = shell("docker pause " <> broker.container)
-  assert said == broker.container <> "\n"
-  let ran = exception.rescue(run)
-  let said = shell("docker unpause " <> broker.container)
-  assert said == broker.container <> "\n"
-  await_up(broker.port)
-  assert ran == Ok(Nil)
-}
-
-@external(erlang, "prague_test_ffi", "await_up")
-fn await_up(port: Int) -> Nil
-
-@external(erlang, "prague_test_ffi", "with_zstd")
-pub fn with_zstd(run: fn() -> Nil) -> Nil
-
-pub fn restart(broker: Broker) -> String {
-  let stopped = shell("docker stop -t 5 " <> broker.container)
-  process.sleep(2000)
-  let started = shell("docker start " <> broker.container)
-  await_up(broker.port)
-  [stopped, started]
-  |> list.filter(fn(said) { said != broker.container <> "\n" })
-  |> string.concat
-}
+@external(erlang, "prague_test_ffi", "said")
+fn said_by(container: String, lines: List(String)) -> Nil
 
 @external(erlang, "prague_test_ffi", "shell")
-pub fn shell(command: String) -> String
+fn shell(command: String) -> String
+
+@external(erlang, "prague_test_ffi", "unique")
+fn unique_number() -> String
 
 @external(erlang, "prague_test_ffi", "quiet")
 pub fn quiet() -> Nil
 
+@external(erlang, "prague_test_ffi", "with_zstd")
+pub fn with_zstd(run: fn() -> Nil) -> Nil
+
+@external(erlang, "prague_test_ffi", "atoms")
+pub fn atoms() -> Int
+
+@external(erlang, "prague_test_ffi", "names_since")
+pub fn names_since(atoms: Int) -> List(String)
+
+@external(erlang, "erlang", "external_size")
+pub fn size(done: fn() -> Nil) -> Int
+
+pub fn prepare() -> Nil {
+  use <- bool.guard(envoy.get("KAFKA_TEST_PORT") == Error(Nil), Nil)
+  use broker <- with_broker
+  within("the reader to be allowed", fn() { prepare_on(broker.port) })
+  said(broker, ["Finished loading of metadata from __consumer_offsets-0"])
+  create_topic(broker, unique("topic"), 1, [])
+}
+
+fn said(broker: Broker, lines: List(String)) -> Nil {
+  use <- within("the broker to say " <> string.join(lines, " and "))
+  said_by(broker.container, lines)
+}
+
 pub fn unique(prefix: String) -> String {
-  prefix <> "-" <> int.to_string(now_ms()) <> int.to_string(int.random(9999))
+  prefix <> "-" <> unique_number()
 }
 
 pub fn topic(broker: Broker, partitions: Int) -> String {
+  topic_with(broker, partitions, [])
+}
+
+pub fn topic_with(
+  broker: Broker,
+  partitions: Int,
+  settings: List(#(String, String)),
+) -> String {
   let topic = unique("topic")
-  create_topic_on(broker.port, topic, partitions, [])
-  allow_on(broker.port, "reader", Topic, topic)
+  create_topic(broker, topic, partitions, settings)
   topic
 }
 
-pub fn topic_for(broker: Broker, partitions: Int, bytes: String) -> String {
-  let topic = unique("topic")
-  create_topic_on(broker.port, topic, partitions, [
-    #("max.message.bytes", bytes),
-  ])
-  allow_on(broker.port, "reader", Topic, topic)
-  topic
+pub fn create_topic(
+  broker: Broker,
+  topic: String,
+  partitions: Int,
+  settings: List(#(String, String)),
+) -> Nil {
+  within("topic " <> topic, fn() {
+    create_topic_on(broker.port, topic, partitions, settings)
+  })
+  said(broker, loaded(topic, partitions))
 }
 
-pub fn create_topic(broker: Broker, topic: String, partitions: Int) -> Nil {
-  create_topic_on(broker.port, topic, partitions, [])
+fn loaded(topic: String, partitions: Int) -> List(String) {
+  list.repeat(topic, partitions)
+  |> list.index_map(fn(topic, partition) {
+    "Log loaded for partition " <> topic <> "-" <> int.to_string(partition)
+  })
 }
 
-pub fn group(broker: Broker) -> String {
-  let group = unique("group")
-  allow_on(broker.port, "reader", Group, group)
-  group
+pub fn group() -> String {
+  unique("group")
 }
 
 pub fn write(
@@ -190,17 +207,20 @@ pub fn write(
   partition: Int,
   bodies: List(String),
 ) -> Int {
-  let messages = list.map(bodies, fn(body) { #(<<>>, [], <<body:utf8>>) })
-  produce_on(broker.port, topic, partition, messages, Plain)
+  list.map(bodies, fn(body) {
+    Written(at_ms: 0, key: <<>>, headers: [], body: <<body:utf8>>)
+  })
+  |> write_with(broker, topic, partition, _, Plain)
 }
 
 pub fn write_with(
   broker: Broker,
   topic: String,
   partition: Int,
-  messages: List(#(BitArray, List(#(String, BitArray)), BitArray)),
+  messages: List(Written),
   codec: Codec,
 ) -> Int {
+  use <- within("a write to " <> topic)
   produce_on(broker.port, topic, partition, messages, codec)
 }
 
@@ -210,44 +230,62 @@ pub fn delete_before(
   partition: Int,
   offset: Int,
 ) -> Nil {
+  use <- within("messages of " <> topic <> " to be deleted")
   delete_records_on(broker.port, topic, partition, offset)
 }
 
-pub fn places(
+pub fn commits(
   broker: Broker,
   group: String,
   topic: String,
   wanted: List(#(Int, Int)),
 ) -> List(#(Int, Int)) {
-  places_by(broker, group, topic, wanted, now_ms() + 10_000)
+  use <- within(group <> " to be at " <> string.inspect(wanted))
+  commits_on(broker.port, group, topic, wanted)
 }
 
-fn places_by(
+pub fn placed(
   broker: Broker,
   group: String,
   topic: String,
-  wanted: List(#(Int, Int)),
-  until: Int,
-) -> List(#(Int, Int)) {
-  let found =
-    committed_on(broker.port, group)
-    |> list.filter_map(fn(each) {
-      case each.0 == topic {
-        True -> Ok(#(each.1, each.2))
-        False -> Error(Nil)
-      }
-    })
-  case found == wanted || now_ms() > until {
-    True -> found
-    False -> {
-      process.sleep(200)
-      places_by(broker, group, topic, wanted, until)
-    }
-  }
+  places: List(#(Int, Int)),
+) -> Nil {
+  let commits = commits(broker, group, topic, places)
+  assert list.length(commits) >= list.length(places)
 }
 
-pub fn members(broker: Broker, group: String) -> Int {
+pub fn members(broker: Broker, group: String) -> List(String) {
+  use <- within("the members of " <> group)
   members_on(broker.port, group)
+}
+
+pub fn expel(broker: Broker, group: String, member: String) -> Nil {
+  use <- within(member <> " to be out of " <> group)
+  expel_on(broker.port, group, member)
+}
+
+pub fn left(broker: Broker, group: String, member: String) -> Nil {
+  said(broker, [
+    "[Group "
+    <> group
+    <> "] Member "
+    <> member
+    <> " has left group through explicit `LeaveGroup` request",
+  ])
+}
+
+pub fn restart(broker: Broker, topic: String, partitions: Int) -> Nil {
+  let command = "docker restart -t 1 " <> broker.container
+  assert within(command, fn() { shell(command) }) == broker.container <> "\n"
+  said(broker, [
+    "Kafka Server started",
+    "Finished loading of metadata from __consumer_offsets-0",
+    ..loaded(topic, partitions)
+  ])
+}
+
+pub type Timer {
+  Timer(ms: Int, ring: fn() -> Nil)
 }
 
 pub type Inbox {
@@ -255,7 +293,10 @@ pub type Inbox {
     name: process.Name(prague.Signal),
     messages: Subject(Message),
     dones: Subject(fn() -> Nil),
-    events: Subject(Event),
+    connection: Subject(Event),
+    group: Subject(Event),
+    reading: Subject(Event),
+    timers: Subject(Timer),
   )
 }
 
@@ -264,8 +305,43 @@ pub fn inbox() -> Inbox {
     name: process.new_name("test_consumer"),
     messages: process.new_subject(),
     dones: process.new_subject(),
-    events: process.new_subject(),
+    connection: process.new_subject(),
+    group: process.new_subject(),
+    reading: process.new_subject(),
+    timers: process.new_subject(),
   )
+}
+
+pub fn hear(inbox: Inbox, event: Event) -> Nil {
+  case event {
+    prague.Connected | prague.Disconnected(..) ->
+      process.send(inbox.connection, event)
+    prague.Assigned(..) | prague.Released(..) ->
+      process.send(inbox.group, event)
+    prague.Interrupted(..) | prague.Skipped(..) ->
+      process.send(inbox.reading, event)
+  }
+}
+
+pub fn next(events: Subject(Event), kind: String) -> Event {
+  receive(events, kind)
+}
+
+pub fn timer(inbox: Inbox, ms: Int) -> Timer {
+  let asked = receive(inbox.timers, "a timer of " <> int.to_string(ms) <> " ms")
+  case asked.ms == ms {
+    True -> asked
+    False -> timer(inbox, ms)
+  }
+}
+
+pub fn asked(inbox: Inbox, ms: Int) -> Nil {
+  assert timer(inbox, ms).ms == ms
+}
+
+pub fn ring(inbox: Inbox, ms: Int) -> Nil {
+  let timer = timer(inbox, ms)
+  timer.ring()
 }
 
 pub fn consumer(
@@ -286,7 +362,7 @@ pub fn consumer(
       process.send(inbox.messages, message)
       prague.Done
     },
-    on_event: process.send(inbox.events, _),
+    on_event: hear(inbox, _),
   )
 }
 
@@ -303,14 +379,14 @@ pub fn handling(
 pub fn logged_in(
   broker: Broker,
   inbox: Inbox,
-  username: String,
+  name: String,
   password: String,
   group: String,
   topic: String,
 ) -> Consumer {
   Consumer(
     ..consumer(broker, inbox, group, [topic]),
-    login: prague.Plain(fn() { #(username, password) }),
+    login: prague.Plain(fn() { #(name, password) }),
   )
 }
 
@@ -329,11 +405,10 @@ pub fn over_tls(
   )
 }
 
-const quick =
-  Pace(retry_first_ms: 100, retry_longest_ms: 1000, session_seconds: 3)
-
-pub fn start(consumer: Consumer) -> Pid {
-  start_child(prague.supervised_at(consumer, quick))
+pub fn start(inbox: Inbox, consumer: Consumer) -> Pid {
+  let after = fn(ms, ring) { process.send(inbox.timers, Timer(ms, ring)) }
+  prague.supervised_with(consumer, after, stop_within_ms: an_hour_ms)
+  |> start_child
 }
 
 pub fn start_as_usual(consumer: Consumer) -> Pid {
@@ -350,6 +425,34 @@ fn start_child(
   root.pid
 }
 
+pub fn ending(pid: Pid) -> Selector(process.ExitReason) {
+  let monitor = process.monitor(pid)
+  process.new_selector()
+  |> process.select_specific_monitor(monitor, fn(down) { down.reason })
+}
+
+pub fn kill(pids: List(Pid)) -> Nil {
+  let endings = list.map(pids, ending)
+  list.each(pids, process.kill)
+  list.each(endings, await(_, "it to be killed"))
+}
+
+pub fn stopping(root: Pid) -> Selector(process.ExitReason) {
+  let ending = ending(root)
+  process.unlink(root)
+  process.send_abnormal_exit(root, atom.create("shutdown"))
+  ending
+}
+
+pub fn stopped(stopping: Selector(process.ExitReason)) -> Nil {
+  assert await(stopping, "the tree to stop")
+    == process.Abnormal(atom.to_dynamic(atom.create("shutdown")))
+}
+
+pub fn stop_tree(root: Pid) -> Nil {
+  stopped(stopping(root))
+}
+
 pub fn bodies(inbox: Inbox, count: Int) -> List(String) {
   list.map(messages(inbox, count), body)
 }
@@ -360,66 +463,31 @@ pub fn body(message: Message) -> String {
 }
 
 pub fn messages(inbox: Inbox, count: Int) -> List(Message) {
-  take(inbox.messages, count)
+  take(inbox.messages, count, "a message")
 }
 
 pub fn dones(inbox: Inbox, count: Int) -> List(fn() -> Nil) {
-  take(inbox.dones, count)
+  take(inbox.dones, count, "a done")
 }
 
-fn take(subject: Subject(a), count: Int) -> List(a) {
+fn take(subject: Subject(a), count: Int, what: String) -> List(a) {
   case count {
     0 -> []
-    more ->
-      case process.receive(subject, 20_000) {
-        Ok(one) -> [one, ..take(subject, more - 1)]
-        Error(Nil) -> []
-      }
+    more -> {
+      let one = receive(subject, what)
+      [one, ..take(subject, more - 1, what)]
+    }
   }
 }
 
-pub fn finish(inbox: Inbox, count: Int) -> Int {
+pub fn finish(inbox: Inbox, count: Int) -> Nil {
   case count {
-    0 -> 0
-    more ->
-      case process.receive(inbox.dones, 20_000) {
-        Ok(done) -> {
-          done()
-          1 + finish(inbox, more - 1)
-        }
-        Error(Nil) -> 0
-      }
-  }
-}
-
-pub fn bodies_now(inbox: Inbox) -> List(String) {
-  list.map(messages_until_quiet(inbox, 500), body)
-}
-
-pub fn messages_until_quiet(inbox: Inbox, quiet_ms: Int) -> List(Message) {
-  case process.receive(inbox.messages, quiet_ms) {
-    Ok(message) -> [message, ..messages_until_quiet(inbox, quiet_ms)]
-    Error(Nil) -> []
-  }
-}
-
-pub fn messages_until(
-  inbox: Inbox,
-  enough: fn(List(Message)) -> Bool,
-) -> List(Message) {
-  gather(inbox, enough, now_ms() + 30_000, [])
-}
-
-fn gather(
-  inbox: Inbox,
-  enough: fn(List(Message)) -> Bool,
-  until: Int,
-  so_far: List(Message),
-) -> List(Message) {
-  use <- bool.guard(enough(so_far), list.reverse(so_far))
-  case process.receive(inbox.messages, int.max(until - now_ms(), 0)) {
-    Ok(message) -> gather(inbox, enough, until, [message, ..so_far])
-    Error(Nil) -> list.reverse(so_far)
+    0 -> Nil
+    more -> {
+      let done = receive(inbox.dones, "a done")
+      done()
+      finish(inbox, more - 1)
+    }
   }
 }
 
@@ -431,36 +499,46 @@ pub fn counter() -> Counter
 @external(erlang, "prague_test_ffi", "counted")
 pub fn count(counter: Counter) -> Int
 
-pub fn nothing_more(inbox: Inbox, for_ms: Int) -> Bool {
-  process.receive(inbox.messages, for_ms) == Error(Nil)
+@external(erlang, "prague_ffi", "derived")
+pub fn derived(
+  name: process.Name(prague.Signal),
+  suffix: String,
+) -> process.Name(message)
+
+pub fn named(inbox: Inbox, suffix: String) -> Pid {
+  let assert Ok(pid) = process.named(derived(inbox.name, suffix))
+  pid
 }
 
-pub fn next(inbox: Inbox, kind: String) -> Event {
-  next_by(inbox, kind, now_ms() + 20_000, [])
+pub fn membership(inbox: Inbox) -> Pid {
+  named(inbox, "")
 }
 
-fn next_by(
-  inbox: Inbox,
-  kind: String,
-  until: Int,
-  passed: List(Event),
-) -> Event {
-  case process.receive(inbox.events, int.max(until - now_ms(), 0)) {
-    Error(Nil) ->
-      panic as {
-        "no " <> kind <> ", only " <> string.inspect(list.reverse(passed))
-      }
-    Ok(event) ->
-      case string.starts_with(string.inspect(event), kind) {
-        True -> event
-        False -> next_by(inbox, kind, until, [event, ..passed])
-      }
-  }
+@external(erlang, "prague_test_ffi", "coordinator_of")
+pub fn coordinator_of(membership: Pid) -> Pid
+
+@external(erlang, "prague_test_ffi", "readers_of")
+pub fn readers_of(membership: Pid) -> List(Pid)
+
+@external(erlang, "prague_test_ffi", "fetcher_of")
+pub fn fetcher_of(reader: Pid) -> Pid
+
+@external(erlang, "prague_test_ffi", "connections_below")
+pub fn connections_below(membership: Pid) -> List(Pid)
+
+@external(erlang, "prague_test_ffi", "commit")
+fn commit_of(membership: Pid) -> Nil
+
+pub fn commit(inbox: Inbox) -> Nil {
+  use <- within("what is done to be committed")
+  commit_of(membership(inbox))
 }
 
-pub fn events(inbox: Inbox) -> List(Event) {
-  case process.receive(inbox.events, 0) {
-    Ok(event) -> [event, ..events(inbox)]
-    Error(Nil) -> []
-  }
-}
+@external(erlang, "prague_test_ffi", "suspend")
+pub fn suspend(pid: Pid) -> Nil
+
+@external(erlang, "prague_test_ffi", "watch")
+pub fn watch(watcher: Pid) -> Nil
+
+@external(erlang, "prague_test_ffi", "fetches")
+pub fn fetches() -> List(Int)

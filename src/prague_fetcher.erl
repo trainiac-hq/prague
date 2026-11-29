@@ -1,6 +1,6 @@
 -module(prague_fetcher).
--export([start/5, fetch/2]).
--export([run/5, fetch_from/4]).
+-export([start/6, fetch/2]).
+-export([run/6, fetch_from/4]).
 
 -include_lib("kafka_protocol/include/kpro.hrl").
 
@@ -9,18 +9,18 @@
 -define(TRIES, 40).
 -define(TRY_AGAIN_MS, 500).
 
-start(Connection, Topic, Partition, BytesAtOnce, Tell) ->
-    proc_lib:spawn_link(?MODULE, run, [Connection, Topic, Partition, BytesAtOnce, Tell]).
+start(Connection, Topic, Partition, BytesAtOnce, After, Tell) ->
+    proc_lib:spawn_link(?MODULE, run, [Connection, Topic, Partition, BytesAtOnce, After, Tell]).
 
 fetch(Fetcher, From) ->
     Fetcher ! {fetch, From},
     nil.
 
-run({Endpoints, Config}, Topic, Partition, BytesAtOnce, Tell) ->
+run({Endpoints, Config}, Topic, Partition, BytesAtOnce, After, Tell) ->
     case kpro:connect_partition_leader(Endpoints, Config, Topic, Partition) of
         {ok, Connection} ->
             try
-                serve({Connection, Topic, Partition}, BytesAtOnce, Tell)
+                serve({Connection, Topic, Partition, After}, BytesAtOnce, Tell)
             after
                 kpro:close_connection(Connection)
             end;
@@ -45,13 +45,13 @@ serve(Place, BytesAtOnce, Tell) ->
 
 fetch_first(Place, {some, Offset}, BytesAtOnce) ->
     fetch_from(Place, Offset, BytesAtOnce, ?TRIES);
-fetch_first({Connection, Topic, Partition} = Place, none, BytesAtOnce) ->
+fetch_first({Connection, Topic, Partition, _After} = Place, none, BytesAtOnce) ->
     case brod_utils:resolve_offset(Connection, Topic, Partition, earliest) of
         {ok, Offset} -> fetch_from(Place, Offset, BytesAtOnce, ?TRIES);
         {error, Reason} -> {failed, prague_ffi:leader_problem(Topic, Reason)}
     end.
 
-fetch_from({Connection, Topic, Partition} = Place, Offset, BytesAtOnce, Tries) ->
+fetch_from({Connection, Topic, Partition, _After} = Place, Offset, BytesAtOnce, Tries) ->
     Request = brod_kafka_request:fetch(
         Connection, Topic, Partition, Offset, ?WAIT_MS, 1, BytesAtOnce, ?kpro_read_committed
     ),
@@ -98,6 +98,10 @@ messages(Offset, Header, Batches) ->
 
 try_again(_Place, Offset, _BytesAtOnce, 0) ->
     {failed, {unreadable, <<"nothing is sent from offset ", (integer_to_binary(Offset))/binary, ", and there's more">>}};
-try_again(Place, Offset, BytesAtOnce, Tries) ->
-    timer:sleep(?TRY_AGAIN_MS),
-    fetch_from(Place, Offset, BytesAtOnce, Tries - 1).
+try_again({_Connection, _Topic, _Partition, After} = Place, Offset, BytesAtOnce, Tries) ->
+    Fetcher = self(),
+    Again = make_ref(),
+    After(?TRY_AGAIN_MS, fun() -> Fetcher ! Again, nil end),
+    receive
+        Again -> fetch_from(Place, Offset, BytesAtOnce, Tries - 1)
+    end.

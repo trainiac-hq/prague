@@ -1,11 +1,11 @@
 -module(prague_ffi).
 -behaviour(brod_group_member).
 
--export([tell/2, derived/2, exit_as/1]).
+-export([run_after/2, tell/2, derived/2, exit_as/1]).
 -export([connection/3, check/3, start_client/2, ended/1]).
--export([start_coordinator/4, ack/5, let_go/1]).
+-export([start_coordinator/3, ack/5, let_go/1]).
 -export([new_in_hand/0, put_in_hand/2, count_in_hand/1]).
--export([leave/2, stop/2]).
+-export([leave/3, stop/3, kill/1]).
 -export([message/3, topic_problem/2, leader_problem/2, lost/1, unreadable/2]).
 -export([auth/7]).
 -export([assignments_received/4, assignments_revoked/1, get_committed_offsets/2]).
@@ -16,6 +16,10 @@
 -define(CONNECT_MS, 10000).
 -define(REQUEST_MS, 10000).
 -define(SILENT_MS, 90000).
+
+run_after(Ms, Run) ->
+    {ok, _} = timer:apply_after(Ms, Run),
+    nil.
 
 tell(Name, Signal) ->
     case whereis(Name) of
@@ -164,19 +168,18 @@ ended({abnormal, Reason}) ->
 ended(Reason) ->
     {lost, atom_to_binary(Reason)}.
 
-start_coordinator(Client, Group, Topics, Session) ->
-    Heartbeat = max(Session div 9, 1),
+start_coordinator(Client, Group, Topics) ->
     started(
         brod_group_coordinator:start_link(
             Client,
             Group,
             Topics,
             [
-                {session_timeout_seconds, Session},
-                {rebalance_timeout_seconds, min(30, Session)},
-                {heartbeat_rate_seconds, Heartbeat},
+                {session_timeout_seconds, 45},
+                {rebalance_timeout_seconds, 30},
+                {heartbeat_rate_seconds, 5},
                 {offset_commit_interval_seconds, 1},
-                {rejoin_delay_seconds, Heartbeat},
+                {rejoin_delay_seconds, 5},
                 {max_rejoin_attempts, 1000000},
                 {group_instance_id, null}
             ],
@@ -239,29 +242,32 @@ reason_kind(Reason) when is_atom(Reason) -> atom_to_binary(Reason);
 reason_kind(Reason) when is_atom(element(1, Reason)) -> atom_to_binary(element(1, Reason));
 reason_kind(_Reason) -> <<"a crash">>.
 
-leave(Coordinator, Ms) ->
-    stopped(Coordinator, Ms) =:= shutdown.
+leave(Coordinator, Ms, After) ->
+    stopped(Coordinator, Ms, After) =:= shutdown.
 
-stop(Pid, Ms) ->
-    stopped(Pid, Ms),
+stop(Pid, Ms, After) ->
+    stopped(Pid, Ms, After),
     nil.
 
-stopped(Pid, Ms) ->
+stopped(Pid, Ms, After) ->
+    After(Ms, fun() -> exit(Pid, kill), nil end),
+    exited(Pid, shutdown).
+
+kill(Pid) ->
+    exited(Pid, kill),
+    nil.
+
+exited(Pid, Reason) ->
     Reference = monitor(process, Pid),
     unlink(Pid),
-    exit(Pid, shutdown),
-    stopped(Pid, Reference, erlang:monotonic_time(millisecond) + Ms).
+    exit(Pid, Reason),
+    down(Pid, Reference).
 
-stopped(Pid, Reference, Deadline) ->
+down(Pid, Reference) ->
     receive
         {'DOWN', Reference, process, Pid, Reason} ->
             Reason;
         {coordinator_said, Pid, {taken, From}} ->
             let_go(From),
-            stopped(Pid, Reference, Deadline)
-    after max(0, Deadline - erlang:monotonic_time(millisecond)) ->
-        exit(Pid, kill),
-        receive
-            {'DOWN', Reference, process, Pid, Reason} -> Reason
-        end
+            down(Pid, Reference)
     end.

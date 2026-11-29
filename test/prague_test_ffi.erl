@@ -1,30 +1,22 @@
 -module(prague_test_ffi).
--export([create_topic/4, allow/4, delete_records/4, produce/5, committed/2, members/2]).
--export([named/2, coordinator_of/1, readers_of/1, fetcher_of/1, connections_below/1]).
--export([kill/1, stop_tree/1, atoms/0, system_time_ms/0]).
--export([await_up/1, with_zstd/1, compress/1, decompress/1]).
--export([fetched/2, shell/1, quiet/0, counter/0, counted/1]).
+-export([prepare/1, create_topic/4, delete_records/4, produce/5]).
+-export([commits/4, members/2, expel/3]).
+-export([said/2, shell/1, unique/0, quiet/0, atoms/0, names_since/1]).
+-export([coordinator_of/1, readers_of/1, fetcher_of/1, connections_below/1]).
+-export([commit/1, suspend/1, watch/1, fetches/0]).
+-export([with_zstd/1, compress/1, decompress/1]).
+-export([fetched/2, counter/0, counted/1]).
 
+-include_lib("brod/include/brod.hrl").
 -include_lib("kafka_protocol/include/kpro.hrl").
 
+-define(LONG_MS, 60000).
+
 as_admin(Port, Do) ->
-    Config = #{sasl => {plain, <<"admin">>, <<"admin">>}, nolink => true, connect_timeout => 5000},
+    Config = #{sasl => {plain, <<"admin">>, <<"admin">>}, nolink => true, connect_timeout => ?LONG_MS},
     {ok, Connection} = kpro:connect_any([{"localhost", Port}], Config),
     try Do(Connection)
     after kpro:close_connection(Connection)
-    end.
-
-await_up(Port) ->
-    await_up(Port, 100).
-
-await_up(Port, Tries) when Tries > 0 ->
-    try
-        {ok, _} = as_admin(Port, fun(C) -> kpro:discover_coordinator(C, group, <<"any">>, 2000) end),
-        nil
-    catch
-        _:_ ->
-            timer:sleep(200),
-            await_up(Port, Tries - 1)
     end.
 
 newest(Connection, Api) ->
@@ -32,46 +24,38 @@ newest(Connection, Api) ->
     Newest.
 
 ask(Connection, Request) ->
-    {ok, #kpro_rsp{msg = Answer}} = kpro:request_sync(Connection, Request, 10000),
+    {ok, #kpro_rsp{msg = Answer}} = kpro:request_sync(Connection, Request, infinity),
     Answer.
 
 create_topic(Port, Topic, Partitions, Settings) ->
     as_admin(Port, fun(C) ->
         Wanted = #{name => Topic, num_partitions => Partitions, replication_factor => 1, assignments => [],
-                   configs => [#{name => Name, value => Value} || {Name, Value} <- Settings]},
-        Request = kpro_req_lib:create_topics(newest(C, create_topics), [Wanted], #{timeout => 5000}),
+                   configs => [#{name => Name, value => Value} || {Name, Value} <- [{<<"retention.ms">>, <<"-1">>} | Settings]]},
+        Request = kpro_req_lib:create_topics(newest(C, create_topics), [Wanted], #{timeout => ?LONG_MS}),
         [Created] = kpro:find(topics, ask(C, Request)),
         no_error = kpro:find(error_code, Created),
         nil
     end).
 
-allow(Port, User, Kind, Name) ->
+prepare(Port) ->
     as_admin(Port, fun(C) ->
-        Type = case Kind of topic -> 2; group -> 3 end,
-        Creation = #{resource_type => Type, resource_name => Name, resource_pattern_type => 3,
-                     principal => <<"User:", User/binary>>, host => <<"*">>, operation => 3, permission_type => 3},
-        Request = kpro:make_request(create_acls, 1, #{creations => [Creation]}),
-        [Created] = kpro:find(creation_responses, ask(C, Request)),
-        no_error = kpro:find(error_code, Created),
-        nil
-    end).
-
-with_zstd(Run) ->
-    ok = kpro:provide_compression([{zstd, ?MODULE}]),
-    try Run()
-    after
-        ok = kpro:provide_compression([{zstd, ezstd}])
-    end.
-
-compress(Data) -> iolist_to_binary(zstd:compress(Data)).
-
-decompress(Data) -> iolist_to_binary(zstd:decompress(Data)).
+        Creations = [
+            #{resource_type => Type, resource_name => Prefix, resource_pattern_type => 4,
+              principal => <<"User:reader">>, host => <<"*">>, operation => 3, permission_type => 3}
+         || {Type, Prefix} <- [{2, <<"topic-">>}, {3, <<"group-">>}]
+        ],
+        Request = kpro:make_request(create_acls, 1, #{creations => Creations}),
+        Created = kpro:find(creation_responses, ask(C, Request)),
+        [no_error, no_error] = [kpro:find(error_code, One) || One <- Created],
+        kpro:discover_coordinator(C, group, <<"any">>, infinity)
+    end),
+    nil.
 
 delete_records(Port, Topic, Partition, Offset) ->
     as_admin(Port, fun(C) ->
         Request = kpro:make_request(delete_records, 1, #{
             topics => [#{topic => Topic, partitions => [#{partition => Partition, offset => Offset}]}],
-            timeout => 5000
+            timeout => ?LONG_MS
         }),
         [Asked] = kpro:find(topics, ask(C, Request)),
         [Deleted] = kpro:find(partitions, Asked),
@@ -80,28 +64,13 @@ delete_records(Port, Topic, Partition, Offset) ->
     end).
 
 produce(Port, Topic, Partition, Messages, Codec) ->
-    produce(Port, Topic, Partition, Messages, Codec, 50).
-
-produce(Port, Topic, Partition, Messages, Codec, Tries) ->
-    case try_produce(Port, Topic, Partition, Messages, Codec) of
-        {ok, Offset} ->
-            Offset;
-        {error, not_leader_for_partition} when Tries > 0 ->
-            timer:sleep(200),
-            produce(Port, Topic, Partition, Messages, Codec, Tries - 1)
-    end.
-
-try_produce(Port, Topic, Partition, Messages, Codec) ->
     as_admin(Port, fun(C) ->
-        Batch = [#{key => K, value => V, headers => H} || {K, H, V} <- Messages],
-        Encoded = encode(Batch, Codec),
-        Request = kpro_req_lib:produce(7, Topic, Partition, Encoded, #{}),
+        Batch = [#{ts => At, key => K, value => V, headers => H} || {written, At, K, H, V} <- Messages],
+        Request = kpro_req_lib:produce(7, Topic, Partition, encode(Batch, Codec), #{}),
         [Answered] = kpro:find(responses, ask(C, Request)),
         [One] = kpro:find(partition_responses, Answered),
-        case kpro:find(error_code, One) of
-            no_error -> {ok, kpro:find(base_offset, One)};
-            Code -> {error, Code}
-        end
+        no_error = kpro:find(error_code, One),
+        kpro:find(base_offset, One)
     end).
 
 encode(Batch, plain) ->
@@ -115,29 +84,138 @@ encoded(Batch, Codec) ->
     {Size, Bytes} = kpro_batch:encode(2, Batch, Codec),
     {magic_v2, Size, Bytes}.
 
-committed(Port, Group) ->
-    Config = [{sasl, {plain, <<"admin">>, <<"admin">>}}, {connect_timeout, 5000}],
-    case brod:fetch_committed_offsets([{"localhost", Port}], Config, Group) of
-        {ok, Topics} ->
-            lists:sort([
-                {kpro:find(name, T), kpro:find(partition_index, P), kpro:find(committed_offset, P)}
-             || T <- Topics, P <- kpro:find(partitions, T)
-            ]);
-        {error, _} ->
-            []
+with_zstd(Run) ->
+    ok = kpro:provide_compression([{zstd, ?MODULE}]),
+    try Run()
+    after
+        ok = kpro:provide_compression([{zstd, ezstd}])
     end.
+
+compress(Data) -> iolist_to_binary(zstd:compress(Data)).
+
+decompress(Data) -> iolist_to_binary(zstd:decompress(Data)).
+
+commits(Port, Group, Topic, Wanted) ->
+    as_admin(Port, fun(C) -> commits(C, Group, Topic, Wanted, 0, []) end).
+
+commits(C, Group, Topic, Wanted, From, Before) ->
+    {ok, {_End, Messages}} = brod:fetch(C, <<"__consumer_offsets">>, 0, From, #{max_wait_time => ?LONG_MS}),
+    Commits = Before ++ [Commit || M <- Messages, Commit <- commit(M, Group, Topic)],
+    case lists:sort(maps:to_list(maps:from_list(Commits))) of
+        Wanted -> Commits;
+        _ -> commits(C, Group, Topic, Wanted, lists:max([From | [M#kafka_message.offset + 1 || M <- Messages]]), Commits)
+    end.
+
+commit(#kafka_message{key = <<1:16, N:16, Group:N/binary, L:16, Topic:L/binary, Partition:32>>, value = <<_:16, Offset:64, _/binary>>}, Group, Topic) ->
+    [{Partition, Offset}];
+commit(_Message, _Group, _Topic) ->
+    [].
 
 members(Port, Group) ->
     as_admin(Port, fun(C) ->
         [Described] = kpro:find(groups, ask(C, kpro:make_request(describe_groups, 0, [{groups, [Group]}]))),
         no_error = kpro:find(error_code, Described),
-        length(kpro:find(members, Described))
+        [kpro:find(member_id, Member) || Member <- kpro:find(members, Described)]
     end).
+
+expel(Port, Group, Member) ->
+    as_admin(Port, fun(C) ->
+        Request = kpro:make_request(leave_group, 0, [{group_id, Group}, {member_id, Member}]),
+        true = lists:member(kpro:find(error_code, ask(C, Request)), [no_error, unknown_member_id]),
+        nil
+    end).
+
+said(Container, Lines) ->
+    Since = string:trim(shell(<<"docker inspect --format '{{.State.StartedAt}}' ", Container/binary>>)),
+    Port = open_port({spawn_executable, os:find_executable("docker")}, [
+        {args, [<<"logs">>, <<"--follow">>, <<"--since">>, Since, Container]},
+        {line, 10000}, binary, stderr_to_stdout
+    ]),
+    heard(Port, Lines).
+
+heard(_Port, []) ->
+    nil;
+heard(Port, Lines) ->
+    receive
+        {Port, {data, {_, Said}}} ->
+            heard(Port, [Line || Line <- Lines, binary:match(Said, Line) =:= nomatch])
+    end.
+
+shell(Command) ->
+    unicode:characters_to_binary(os:cmd(binary_to_list(Command))).
+
+unique() ->
+    iolist_to_binary([os:getpid(), "-", integer_to_binary(erlang:unique_integer([positive]))]).
+
+quiet() ->
+    logger:set_primary_config(level, critical),
+    nil.
+
+atoms() -> erlang:system_info(atom_count).
+
+names_since(Atoms) ->
+    Since = [atom_to_binary(binary_to_term(<<131, $K, Atom:24>>)) || Atom <- lists:seq(Atoms, atoms() - 1)],
+    [Name || Name <- Since, re:run(Name, "\\$[0-9]") =/= nomatch].
+
+coordinator_of(Membership) ->
+    [Coordinator] = [P || P <- linked(Membership), initial(P) =:= {brod_group_coordinator, init, 1}],
+    Coordinator.
+
+readers_of(Membership) ->
+    [P || P <- linked(Membership), lists:any(fun is_fetcher/1, linked(P))].
+
+fetcher_of(Reader) ->
+    [Fetcher] = [P || P <- linked(Reader), is_fetcher(P)],
+    Fetcher.
+
+connections_below(Membership) ->
+    Connected = [coordinator_of(Membership) | [fetcher_of(R) || R <- readers_of(Membership)]],
+    [C || P <- Connected, C <- linked(P), initial(C) =:= {kpro_connection, init, 4}].
+
+linked(Pid) ->
+    case process_info(Pid, links) of
+        {links, Links} -> [P || P <- Links, is_pid(P)];
+        undefined -> []
+    end.
+
+is_fetcher(Pid) ->
+    initial(Pid) =:= {prague_fetcher, run, 6}.
+
+initial(Pid) ->
+    case process_info(Pid, dictionary) of
+        {dictionary, D} -> proplists:get_value('$initial_call', D);
+        undefined -> undefined
+    end.
+
+state(Pid) -> sys:get_state(Pid, infinity).
+
+commit(Membership) ->
+    lists:foreach(fun state/1, readers_of(Membership) ++ [Membership]),
+    ok = brod_group_coordinator:commit_offsets(coordinator_of(Membership)),
+    nil.
+
+suspend(Pid) ->
+    true = erlang:suspend_process(Pid),
+    nil.
+
+watch(Watcher) ->
+    1 = erlang:trace(self(), true, [send, {tracer, Watcher}]),
+    nil.
+
+fetches() ->
+    fetches(erlang:trace_delivered(all)).
+
+fetches(Delivered) ->
+    receive
+        {trace, _Reader, send, {fetch, {some, Offset}}, _Fetcher} -> [Offset | fetches(Delivered)];
+        {trace_delivered, all, Delivered} -> []
+    end.
 
 fetched(Sends, Again) ->
     Server = spawn_link(fun() -> serve(Sends) end),
+    After = fun(500, Ring) -> Ring() end,
     Fetched =
-        case prague_fetcher:fetch_from({Server, <<"trains">>, 0}, 5, 1000, Again) of
+        case prague_fetcher:fetch_from({Server, <<"trains">>, 0, After}, 5, 1000, Again) of
             {fetched, Next, Messages} ->
                 {ok, {Next, [{Offset, Body} || {message, <<"trains">>, 0, Offset, {some, _At}, <<"k">>, [], Body} <- Messages]}};
             {failed, {unreadable, Why}} ->
@@ -168,6 +246,8 @@ sent(nothing) ->
     <<>>;
 sent(message) ->
     batch(0, #{key => <<"k">>, value => <<"five">>, headers => []});
+sent(part) ->
+    binary:part(sent(message), 0, 30);
 sent(transaction_end) ->
     batch(16#20, #{key => <<0:16, 0:16>>, value => <<0:16, 0:32>>, headers => []}).
 
@@ -177,74 +257,6 @@ batch(Attributes, Message) ->
     Size = Length + 12,
     Body = <<Attributes:16, Rest/binary>>,
     <<5:64, Length:32, Epoch:32, 2:8, (crc32cer:nif(Body)):32, Body/binary>>.
-
-named(Name, Suffix) ->
-    case whereis(binary_to_atom(<<(atom_to_binary(Name))/binary, Suffix/binary>>)) of
-        undefined -> {error, nil};
-        Pid -> {ok, Pid}
-    end.
-
-coordinator_of(Membership) ->
-    first([P || P <- linked(Membership), initial(P) =:= {brod_group_coordinator, init, 1}]).
-
-first([]) -> {error, nil};
-first([Pid | _]) -> {ok, Pid}.
-
-linked(Pid) ->
-    case process_info(Pid, links) of
-        {links, Links} -> [P || P <- Links, is_pid(P)];
-        undefined -> []
-    end.
-
-readers_of(Membership) ->
-    [P || P <- linked(Membership), lists:any(fun is_fetcher/1, linked(P))].
-
-fetcher_of(Reader) ->
-    first([P || P <- linked(Reader), is_fetcher(P)]).
-
-is_fetcher(Pid) ->
-    initial(Pid) =:= {prague_fetcher, run, 5}.
-
-connections_below(Membership) ->
-    {ok, Coordinator} = coordinator_of(Membership),
-    Fetchers = [F || R <- readers_of(Membership), {ok, F} <- [fetcher_of(R)]],
-    [C || P <- [Coordinator | Fetchers], C <- linked(P), initial(C) =:= {kpro_connection, init, 4}].
-
-initial(Pid) ->
-    case process_info(Pid, dictionary) of
-        {dictionary, D} -> proplists:get_value('$initial_call', D);
-        undefined -> undefined
-    end.
-
-text(Term) -> unicode:characters_to_binary(io_lib:format("~0p", [Term])).
-
-kill(Pid) ->
-    Reference = monitor(process, Pid),
-    exit(Pid, kill),
-    receive
-        {'DOWN', Reference, process, Pid, _} -> nil
-    after 5000 -> erlang:error(still_there)
-    end.
-
-stop_tree(Pid) ->
-    Reference = monitor(process, Pid),
-    unlink(Pid),
-    exit(Pid, shutdown),
-    receive
-        {'DOWN', Reference, process, Pid, Reason} -> text(Reason)
-    after 30000 -> erlang:error(still_there)
-    end.
-
-atoms() -> erlang:system_info(atom_count).
-
-system_time_ms() -> erlang:system_time(millisecond).
-
-shell(Command) ->
-    unicode:characters_to_binary(os:cmd(binary_to_list(Command))).
-
-quiet() ->
-    logger:set_primary_config(level, critical),
-    nil.
 
 counter() -> atomics:new(1, []).
 
