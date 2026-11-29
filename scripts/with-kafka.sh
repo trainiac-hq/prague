@@ -6,7 +6,7 @@ run=prague-kafka-test-$$
 certificates=$(mktemp -d)
 
 stop() {
-  docker rm --force "$run" >/dev/null 2>&1 || true
+  docker rm --force --volumes "$run" >/dev/null 2>&1 || true
   rm -rf "$certificates"
 }
 trap stop EXIT
@@ -15,7 +15,7 @@ docker ps --all --filter label=prague-kafka-test \
   --format '{{.ID}} {{.Label "prague-kafka-test"}}' |
   while read -r container pid; do
     kill -0 "$pid" 2>/dev/null ||
-      docker rm --force "$container" >/dev/null 2>&1 || true
+      docker rm --force --volumes "$container" >/dev/null 2>&1 || true
   done
 
 (
@@ -47,6 +47,7 @@ people="$people user_admin=\"admin\" user_reader=\"reader\""
 people="$people user_stranger=\"stranger\";"
 docker run --detach --name "$run" --label "prague-kafka-test=$$" \
   --memory 768m --volume "$certificates:/certificates:ro" \
+  --tmpfs /etc/kafka/secrets --tmpfs /mnt/shared/config \
   --publish "127.0.0.1:$clear:9092" --publish "127.0.0.1:$tls:9094" \
   --env KAFKA_NODE_ID=1 \
   --env KAFKA_PROCESS_ROLES=broker,controller \
