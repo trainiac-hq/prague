@@ -11,12 +11,14 @@ pub fn main() -> Nil {
 }
 
 fn of_nowhere(inbox: Inbox) -> Consumer {
-  prague.consumer(
+  prague.Consumer(
     name: inbox.name,
     servers: [Server("localhost", 1)],
-    login: prague.Plain(username: "somebody", password: "a secret"),
+    login: prague.Plain(fn() { #("somebody", "a secret") }),
+    security: prague.Tls(prague.SystemCertificates),
     group: "a group",
     topics: ["a topic"],
+    backlog_bytes: 8_000_000,
     on_message: fn(message) {
       process.send(inbox.messages, message)
       prague.Done

@@ -8,7 +8,7 @@ import gleam/list
 import gleam/otp/static_supervisor as supervisor
 import gleam/otp/supervision
 import gleam/string
-import prague.{type Consumer, type Event, type Message}
+import prague.{type Consumer, type Event, type Message, Consumer}
 import prague/internal/pace.{Pace}
 
 pub type Broker {
@@ -274,14 +274,20 @@ pub fn consumer(
   group: String,
   topics: List(String),
 ) -> Consumer {
-  handling(broker, inbox, group, topics, deliver(inbox))
-}
-
-fn deliver(inbox: Inbox) -> fn(Message) -> prague.Next {
-  fn(message) {
-    process.send(inbox.messages, message)
-    prague.Done
-  }
+  Consumer(
+    name: inbox.name,
+    servers: [prague.Server("localhost", broker.port)],
+    login: prague.Plain(fn() { #("reader", "reader") }),
+    security: prague.Unencrypted,
+    group:,
+    topics:,
+    backlog_bytes: 8_000_000,
+    on_message: fn(message) {
+      process.send(inbox.messages, message)
+      prague.Done
+    },
+    on_event: process.send(inbox.events, _),
+  )
 }
 
 pub fn handling(
@@ -291,9 +297,7 @@ pub fn handling(
   topics: List(String),
   on_message: fn(Message) -> prague.Next,
 ) -> Consumer {
-  let server = prague.Server("localhost", broker.port)
-  reading(inbox, server, "reader", "reader", group, topics, on_message)
-  |> prague.security(prague.Unencrypted)
+  Consumer(..consumer(broker, inbox, group, topics), on_message:)
 }
 
 pub fn logged_in(
@@ -304,9 +308,10 @@ pub fn logged_in(
   group: String,
   topic: String,
 ) -> Consumer {
-  let server = prague.Server("localhost", broker.port)
-  reading(inbox, server, username, password, group, [topic], deliver(inbox))
-  |> prague.security(prague.Unencrypted)
+  Consumer(
+    ..consumer(broker, inbox, group, [topic]),
+    login: prague.Plain(fn() { #(username, password) }),
+  )
 }
 
 pub fn over_tls(
@@ -317,28 +322,10 @@ pub fn over_tls(
   host: String,
   trust: prague.Trust,
 ) -> Consumer {
-  let server = prague.Server(host, broker.tls_port)
-  reading(inbox, server, "reader", "reader", group, [topic], deliver(inbox))
-  |> prague.security(prague.Tls(trust))
-}
-
-fn reading(
-  inbox: Inbox,
-  server: prague.Server,
-  username: String,
-  password: String,
-  group: String,
-  topics: List(String),
-  on_message: fn(Message) -> prague.Next,
-) -> Consumer {
-  prague.consumer(
-    name: inbox.name,
-    servers: [server],
-    login: prague.Plain(username:, password:),
-    group:,
-    topics:,
-    on_message:,
-    on_event: process.send(inbox.events, _),
+  Consumer(
+    ..consumer(broker, inbox, group, [topic]),
+    servers: [prague.Server(host, broker.tls_port)],
+    security: prague.Tls(trust),
   )
 }
 

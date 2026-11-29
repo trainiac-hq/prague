@@ -358,8 +358,10 @@ fn reading_waits(broker: Broker, write: fn(String) -> Int) -> Nil {
   assert list.last(offsets) == Ok(13)
   let inbox = broker.inbox()
   let consumer =
-    patient(broker, inbox, group, topic)
-    |> prague.backlog(bytes: 500_000)
+    prague.Consumer(
+      ..patient(broker, inbox, group, topic),
+      backlog_bytes: 500_000,
+    )
   let root = broker.start(consumer)
   assert list.length(broker.messages(inbox, 2)) == 2
   assert broker.nothing_more(inbox, 1500)

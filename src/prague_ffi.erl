@@ -42,8 +42,8 @@ connection(Servers, Login, Security) ->
     ],
     {Endpoints, login(Login) ++ security(Security) ++ Config}.
 
-login(none) -> [];
-login({some, Login}) -> [{sasl, {callback, ?MODULE, Login}}].
+login(anonymous) -> [];
+login({plain, Login}) -> [{sasl, {callback, ?MODULE, Login}}].
 
 security(unencrypted) ->
     [];

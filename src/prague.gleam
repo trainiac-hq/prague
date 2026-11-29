@@ -17,42 +17,17 @@ import gleam/string
 import prague/internal/ledger.{type Ledger}
 import prague/internal/pace.{type Pace}
 
-pub opaque type Consumer {
+pub type Consumer {
   Consumer(
     name: Name(Signal),
     servers: List(Server),
-    login: Option(fn() -> #(String, String)),
+    login: Login,
+    security: Security,
     group: String,
     topics: List(String),
+    backlog_bytes: Int,
     on_message: fn(Message) -> Next,
     on_event: fn(Event) -> Nil,
-    backlog: Int,
-    security: Security,
-  )
-}
-
-pub fn consumer(
-  name name: Name(Signal),
-  servers servers: List(Server),
-  login login: Login,
-  group group: String,
-  topics topics: List(String),
-  on_message on_message: fn(Message) -> Next,
-  on_event on_event: fn(Event) -> Nil,
-) -> Consumer {
-  Consumer(
-    name:,
-    servers:,
-    login: case login {
-      Anonymous -> None
-      Plain(username:, password:) -> Some(fn() { #(username, password) })
-    },
-    group:,
-    topics:,
-    on_message:,
-    on_event:,
-    backlog: 8_000_000,
-    security: Tls(SystemCertificates),
   )
 }
 
@@ -62,15 +37,7 @@ pub type Server {
 
 pub type Login {
   Anonymous
-  Plain(username: String, password: String)
-}
-
-pub fn backlog(consumer: Consumer, bytes bytes: Int) -> Consumer {
-  Consumer(..consumer, backlog: bytes)
-}
-
-pub fn security(consumer: Consumer, security: Security) -> Consumer {
-  Consumer(..consumer, security:)
+  Plain(username_and_password: fn() -> #(String, String))
 }
 
 pub type Security {
@@ -186,7 +153,7 @@ type Connection
 @external(erlang, "prague_ffi", "connection")
 fn connection(
   servers: List(Server),
-  login: Option(fn() -> #(String, String)),
+  login: Login,
   security: Security,
 ) -> Connection
 
@@ -856,7 +823,7 @@ fn begin(reading: Reading) -> Reading {
       reading.connection,
       reading.topic,
       reading.partition,
-      bytes_at_once(reading.consumer.backlog),
+      bytes_at_once(reading.consumer.backlog_bytes),
       fn(answer) { process.send(self, Answered(by: process.self(), answer:)) },
     )
   Reading(..reading, fetcher: Some(fetcher), ahead: reading.next)
@@ -879,7 +846,7 @@ fn fetch_more(reading: Reading) -> Reading {
 }
 
 fn over_backlog(reading: Reading) -> Bool {
-  reading.ledger.bytes + reading.queued > reading.consumer.backlog
+  reading.ledger.bytes + reading.queued > reading.consumer.backlog_bytes
 }
 
 fn size(message: Message) -> Int {
