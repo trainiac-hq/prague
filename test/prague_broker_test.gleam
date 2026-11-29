@@ -1,4 +1,5 @@
 import broker.{type Broker, type Inbox}
+import gleam/bool
 import gleam/erlang/process
 import gleam/int
 import gleam/list
@@ -559,6 +560,13 @@ pub fn a_group_shares_its_partitions_test() {
   assert broker.stop_tree(second_root) == "shutdown"
 }
 
+fn reads_no_more(name: process.Name(prague.Signal), tries: Int) -> Bool {
+  let closed = list.is_empty(broker.readers_of(broker.named(name, "")))
+  use <- bool.guard(closed || tries == 0, closed)
+  process.sleep(20)
+  reads_no_more(name, tries - 1)
+}
+
 pub fn sharing_out_again_waits_for_what_is_in_hand_test() {
   use broker <- broker.with_broker
   let topic = broker.topic(broker, 2)
@@ -572,7 +580,7 @@ pub fn sharing_out_again_waits_for_what_is_in_hand_test() {
   let read = broker.messages(one, 6)
   let two = broker.inbox()
   let second_root = broker.start(broker.consumer(broker, two, group, [topic]))
-  process.sleep(1500)
+  assert reads_no_more(one.name, 500)
   list.each(read, prague.done(one.name, _))
   assert broker.next(one, "Released") == prague.Released(unfinished: 0)
   let assert prague.Assigned([partition]) = broker.next(two, "Assigned")
