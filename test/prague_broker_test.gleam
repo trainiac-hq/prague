@@ -582,13 +582,24 @@ pub fn sharing_out_again_waits_for_what_is_in_hand_test() {
   assert broker.stop_tree(second_root) == "shutdown"
 }
 
-fn places_and_repeats(
-  messages: List(prague.Message),
-) -> #(set.Set(#(Int, Int)), Int) {
-  let places =
-    list.map(messages, fn(message) { #(message.partition, message.offset) })
-    |> set.from_list
-  #(places, list.length(messages) - set.size(places))
+fn place(message: prague.Message) -> #(Int, Int) {
+  #(message.partition, message.offset)
+}
+
+fn places(messages: List(prague.Message)) -> set.Set(#(Int, Int)) {
+  list.map(messages, place) |> set.from_list
+}
+
+fn came_again(
+  rounds: List(List(prague.Message)),
+  before: set.Set(#(Int, Int)),
+) -> Int {
+  case rounds {
+    [] -> 0
+    [round, ..later] ->
+      list.count(round, fn(message) { set.contains(before, place(message)) })
+      + came_again(later, set.union(before, places(round)))
+  }
 }
 
 type When {
@@ -617,30 +628,34 @@ fn surviving(
     })
     let more =
       broker.messages_until(inbox, fn(more) {
-        set.size(places_and_repeats(list.append(so_far, more)).0) == total
+        set.size(places(list.append(so_far, more))) == total
       })
-    let so_far = list.append(so_far, more)
-    assert set.size(places_and_repeats(so_far).0) == total
+    assert set.size(places(list.append(so_far, more))) == total
     case when {
-      Committed -> committed(total / 2)
-      AtOnce -> Nil
+      Committed -> {
+        committed(total / 2)
+        list.append(more, broker.messages_until_quiet(inbox, 0))
+      }
+      AtOnce -> more
     }
-    so_far
   }
   let first = round([], "a", 10)
   harm(name)
   let second = round(first, "b", 20)
   let atoms = broker.atoms()
   harm(name)
-  let third = round(second, "c", 30)
+  let third = round(list.append(first, second), "c", 30)
   committed(15)
-  let all = list.append(third, broker.messages_until_quiet(inbox, 300))
-  let #(places, repeats) = places_and_repeats(all)
-  assert set.size(places) == 30
+  let rounds = [first, second, third, broker.messages_until_quiet(inbox, 300)]
+  let all = list.flatten(rounds)
+  assert set.size(places(all)) == 30
   assert process.is_alive(root)
   assert broker.atoms() == atoms
   assert broker.stop_tree(root) == "shutdown"
-  repeats
+  case when {
+    Committed -> came_again(rounds, set.new())
+    AtOnce -> list.length(all) - set.size(places(all))
+  }
 }
 
 fn kill_client(name: process.Name(prague.Signal)) -> Nil {
@@ -727,7 +742,7 @@ pub fn restarting_the_broker_test() {
     assert broker.restart(broker) == ""
     assert process.is_alive(membership)
   }
-  assert surviving(broker, Committed, restart) >= 0
+  assert surviving(broker, Committed, restart) == 0
 }
 
 pub fn what_cannot_be_read_is_news_test() {
