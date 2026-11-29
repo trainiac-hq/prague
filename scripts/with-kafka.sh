@@ -72,15 +72,11 @@ docker run --detach --name "$run" --label "prague-kafka-test=$$" \
   --env KAFKA_GROUP_MIN_SESSION_TIMEOUT_MS=1000 \
   apache/kafka-native:4.4.0 >/dev/null
 
-for tries in $(seq 300); do
-  if docker logs "$run" 2>&1 | grep -q "Kafka Server started"; then break; fi
-  if [ "$tries" = 300 ]; then
-    echo "Kafka wasn't ready after $tries tries:" >&2
-    docker logs --tail 20 "$run" >&2
-    exit 1
-  fi
-  sleep 0.1
-done
+if ! grep -q "Kafka Server started" <(docker logs --follow "$run" 2>&1); then
+  echo "Kafka didn't start:" >&2
+  docker logs --tail 20 "$run" >&2
+  exit 1
+fi
 
 export KAFKA_TEST_PORT=$clear
 export KAFKA_TEST_TLS_PORT=$tls
