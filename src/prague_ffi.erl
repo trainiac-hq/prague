@@ -29,7 +29,6 @@ tell(Name, Signal) ->
 derived(Name, Suffix) ->
     binary_to_atom(<<(atom_to_binary(Name))/binary, Suffix/binary>>).
 
-%% What's linked to a process goes with it, but not when it ends normally.
 exit_as(normal) -> exit(shutdown);
 exit_as(killed) -> exit(killed);
 exit_as({abnormal, Reason}) -> exit(Reason).
@@ -60,7 +59,6 @@ security({tls, Trust}) ->
         ]}
     ].
 
-%% A file, and not `public_key:cacerts_get()`, as a process that crashes logs its options.
 authorities({certificate_file, Path}) ->
     binary_to_list(Path);
 authorities(system_certificates) ->
@@ -259,7 +257,6 @@ stopped(Pid, Reference, Deadline) ->
     receive
         {'DOWN', Reference, process, Pid, Reason} ->
             Reason;
-        %% It doesn't stop before its partitions are let go.
         {coordinator_said, Pid, {taken, From}} ->
             let_go(From),
             stopped(Pid, Reference, Deadline)

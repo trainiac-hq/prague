@@ -6,8 +6,6 @@
 
 -define(WAIT_MS, 5000).
 -define(ANSWER_MS, 30000).
-%% A server that has more can send nothing, as when that's in slower storage. brod's
-%% consumer would go on with the next offset, and nobody would see the message.
 -define(TRIES, 40).
 -define(TRY_AGAIN_MS, 500).
 

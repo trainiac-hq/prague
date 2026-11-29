@@ -1,10 +1,3 @@
-//// Reads Kafka topics as a member of a consumer group.
-////
-//// A group has a place in each partition, which moves on past a message once that
-//// one is done and all those before it are. So no message is lost, and one can come
-//// twice: what isn't done comes again after a crash or a lost connection, and when
-//// the group shares its partitions out again.
-
 import exception
 import gleam/bit_array
 import gleam/bool
@@ -23,7 +16,6 @@ import gleam/result
 import gleam/string
 import prague/internal/ledger.{type Ledger}
 
-/// A consumer and its settings. `consumer` makes one, and `supervised` runs it.
 pub opaque type Consumer {
   Consumer(
     name: Name(Signal),
@@ -41,18 +33,6 @@ pub opaque type Consumer {
   )
 }
 
-/// Describe a consumer.
-///
-/// Make its `name` once, when your program starts. Each call of `process.new_name`
-/// makes an atom, which is never freed.
-///
-/// Any of its `servers` will do, because they say where the others are.
-///
-/// `on_message` is called with a partition's messages one at a time and in order,
-/// and with those of different partitions at the same time.
-///
-/// `on_event` is called by whichever of the consumer's processes has the news. Have
-/// it do little.
 pub fn consumer(
   name name: Name(Signal),
   servers servers: List(Server),
@@ -65,7 +45,6 @@ pub fn consumer(
   Consumer(
     name:,
     servers:,
-    // A function, so that printing a consumer doesn't print its password.
     login: case login {
       Anonymous -> None
       Plain(username:, password:) -> Some(fn() { #(username, password) })
@@ -82,49 +61,33 @@ pub fn consumer(
   )
 }
 
-/// Where a server listens.
 pub type Server {
   Server(host: String, port: Int)
 }
 
-/// Who the servers are told it is.
 pub type Login {
-  /// It doesn't log in.
   Anonymous
-  /// It logs in with SASL PLAIN.
   Plain(username: String, password: String)
 }
 
-/// Set how many bytes of a partition's messages may wait to be done before no more of
-/// them is read. It's 8 MB unless you say.
 pub fn backlog(consumer: Consumer, bytes bytes: Int) -> Consumer {
   Consumer(..consumer, backlog: bytes)
 }
 
-/// Set whether what's sent is encrypted. It's `Tls(SystemCertificates)` unless you
-/// say.
 pub fn security(consumer: Consumer, security: Security) -> Consumer {
   Consumer(..consumer, security:)
 }
 
-/// Whether what's sent is encrypted.
 pub type Security {
   Tls(trust: Trust)
-  /// Anyone on the way can read it, and the password.
   Unencrypted
 }
 
-/// Which certificates are accepted from servers, whose names are checked as well.
 pub type Trust {
-  /// They're signed by an authority that the system trusts.
   SystemCertificates
-  /// They're signed by an authority in this PEM file.
   CertificateFile(path: String)
 }
 
-/// Set how long to wait before what failed is tried again. It's `first_ms`, and twice
-/// as long each time after that, up to `longest_ms`. They're a second and a minute
-/// unless you say.
 pub fn reconnect(
   consumer: Consumer,
   first_ms first_ms: Int,
@@ -138,8 +101,6 @@ pub fn reconnect(
   )
 }
 
-/// Set how long the group keeps the partitions of a consumer that has gone silent. It's
-/// 45 seconds unless you say, and is counted in whole ones.
 pub fn session_timeout(
   consumer: Consumer,
   milliseconds milliseconds: Int,
@@ -147,33 +108,23 @@ pub fn session_timeout(
   Consumer(..consumer, session_ms: milliseconds)
 }
 
-/// A message as Kafka has it.
 pub type Message {
   Message(
     topic: String,
     partition: Int,
-    /// Where it is in the partition.
     offset: Int,
-    /// When it was written, in milliseconds since 1970.
     at_ms: Option(Int),
-    /// Empty when it has none.
     key: BitArray,
     headers: List(#(String, BitArray)),
     body: BitArray,
   )
 }
 
-/// What `on_message` says of a message.
 pub type Next {
-  /// It's done.
   Done
-  /// It isn't yet. Call `done` when it is.
   Later
 }
 
-/// Say that a message that was to be done `Later` is done. Messages can be done in any
-/// order, and by any process. One whose partition has gone to another consumer comes
-/// again there all the same.
 pub fn done(name: Name(Signal), message: Message) -> Nil {
   tell(name, Finished(message.topic, message.partition, message.offset))
 }
@@ -181,65 +132,38 @@ pub fn done(name: Name(Signal), message: Message) -> Nil {
 @external(erlang, "prague_ffi", "tell")
 fn tell(name: Name(signal), signal: signal) -> Nil
 
-/// News of a consumer.
 pub type Event {
-  /// The servers were reached, and let it in.
   Connected
-  /// They weren't or didn't, or it has lost them. It tries again in this long.
   Disconnected(problem: Problem, retry_in_ms: Int)
-  /// The group gave it these partitions.
   Assigned(partitions: List(Partition))
-  /// It has let its partitions go. This many messages weren't done, and come again.
   Released(unfinished: Int)
-  /// Nothing is read from a partition for this long.
   Interrupted(topic: String, partition: Int, problem: Problem, retry_in_ms: Int)
-  /// The messages at the group's place in a partition aren't kept any more. It goes on
-  /// from the oldest there is.
   Skipped(topic: String, partition: Int, place: Option(Int))
 }
 
-/// A partition, and the group's place in it if it has one.
 pub type Partition {
   Partition(topic: String, number: Int, from: Option(Int))
 }
 
-/// What went wrong.
 pub type Problem {
-  /// None of the servers could be reached, each for its own reason.
   Unreachable(servers: List(#(Server, String)))
-  /// The servers don't take the login, and say why.
   LoginRefused(said: String)
-  /// There's no such topic, or the login may not know of it.
   NoSuchTopic(topic: String)
-  /// The login may not read the topic.
   TopicForbidden(topic: String)
-  /// The login may not be in the group.
   GroupForbidden(group: String)
-  /// The servers refuse, with this error of Kafka's.
   Refused(code: String)
-  /// What was read makes no sense. It's read again, and not passed over.
   Unreadable(why: String)
-  /// `on_message` crashed. It's given the message again.
   HandlerCrashed(exception: exception.Exception)
-  /// A connection ended, or a process that the consumer needs.
   Lost(why: String)
 }
 
-/// What became of a consumer that was stopped.
 pub type Stopped {
-  /// It left its group. This many messages weren't done, and come again.
   Left(unfinished: Int)
-  /// It couldn't tell its group in time, which keeps its partitions for as long as
-  /// `session_timeout` says.
   Abandoned(unfinished: Int)
-  /// It crashed before it had stopped.
   Crashed(reason: process.ExitReason)
-  /// No consumer has this name.
   NotRunning
 }
 
-/// A child for a supervisor of yours. It leaves its group when the supervisor stops it,
-/// as it does with `stop`.
 pub fn supervised(
   consumer: Consumer,
 ) -> supervision.ChildSpecification(supervisor.Supervisor) {
@@ -255,8 +179,6 @@ pub fn supervised(
   |> supervisor.supervised
 }
 
-/// Have the consumer with this name read no more, wait a few seconds for what's in hand
-/// to be done, and leave its group. It stays stopped for as long as its supervisor runs.
 pub fn stop(name: Name(Signal)) -> Stopped {
   let subject = process.named_subject(name)
   case process.subject_owner(subject) {
@@ -560,7 +482,6 @@ type Then {
   End(reason: process.ExitReason)
 }
 
-/// What a consumer is sent.
 pub opaque type Signal {
   Join
   Ready
