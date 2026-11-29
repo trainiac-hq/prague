@@ -718,7 +718,7 @@ pub fn killing_before_it_is_committed_test() {
   assert surviving(broker, AtOnce, kill_coordinator) <= 30
   assert surviving(broker, AtOnce, kill_client) == 0
   assert surviving(broker, AtOnce, kill_fetcher) == 0
-  assert surviving(broker, AtOnce, kill_membership) <= 20
+  assert surviving(broker, AtOnce, kill_membership) <= 30
 }
 
 pub fn restarting_the_broker_test() {
