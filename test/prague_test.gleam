@@ -53,6 +53,18 @@ pub fn it_tries_again_by_itself_test() {
   broker.stop_tree(root)
 }
 
+pub fn a_timer_ends_with_its_process_test() {
+  let inbox = broker.inbox()
+  let root = broker.start(inbox, of_nowhere(inbox))
+  assert broker.next(inbox.connection, "Disconnected") == unreachable(1000)
+  let timer = broker.timer(inbox, 1000)
+  broker.stop_tree(root)
+  let name = broker.derived(inbox.name, "_connection")
+  assert process.register(process.self(), name) == Ok(Nil)
+  timer.ring()
+  assert broker.rest(process.named_subject(name)) == []
+}
+
 pub fn a_printed_consumer_does_not_say_its_password_test() {
   let printed = string.inspect(of_nowhere(broker.inbox()))
   assert string.contains(printed, "a group")

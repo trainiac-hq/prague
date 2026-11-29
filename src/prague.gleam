@@ -313,8 +313,9 @@ fn start_connection(
   after: After,
 ) -> actor.StartResult(Nil) {
   let parent = process.self()
-  actor.new_with_initialiser(5000, fn(self) {
+  actor.new_with_initialiser(5000, fn(named) {
     process.trap_exits(True)
+    let self = process.new_subject()
     process.send(self, Connect)
     actor.initialised(Link(
       consumer:,
@@ -330,6 +331,7 @@ fn start_connection(
     ))
     |> actor.selecting(
       process.new_selector()
+      |> process.select(named)
       |> process.select(self)
       |> process.select_trapped_exits(LinkExited),
     )
