@@ -151,8 +151,14 @@ text(Text) when is_binary(Text) -> Text;
 text(Atom) when is_atom(Atom) -> atom_to_binary(Atom);
 text(Term) -> unicode:characters_to_binary(io_lib:format("~0P", [Term, 8])).
 
-start_client(Name, {Endpoints, Config}) ->
-    started(brod_client:start_link(Endpoints, Name, Config)).
+start_client(Name, {Endpoints, Config} = Connection) ->
+    case brod_client:start_link(Endpoints, Name, Config) of
+        {error, {already_started, Orphan}} ->
+            kill(Orphan),
+            start_client(Name, Connection);
+        Started ->
+            started(Started)
+    end.
 
 started({ok, Pid}) -> {ok, Pid};
 started({error, Reason}) -> {error, text(Reason)}.

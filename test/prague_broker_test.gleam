@@ -796,6 +796,11 @@ fn kill_connection(scene: Scene) -> Nil {
   joined(scene)
 }
 
+fn leave_a_client_behind(scene: Scene) -> Nil {
+  broker.suspend(broker.named(scene.inbox, "_client"))
+  kill_connection(scene)
+}
+
 fn kill_membership(scene: Scene) -> Nil {
   broker.kill([broker.membership(scene.inbox)])
   assigned(scene)
@@ -844,6 +849,11 @@ pub fn killing_the_client_test() {
 pub fn killing_the_connection_test() {
   use broker <- broker.with_broker
   assert surviving(broker, Committed, kill_connection) == 0
+}
+
+pub fn leaving_a_client_behind_test() {
+  use broker <- broker.with_broker
+  assert surviving(broker, Committed, leave_a_client_behind) == 0
 }
 
 pub fn killing_the_membership_test() {
