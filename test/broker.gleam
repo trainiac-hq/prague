@@ -87,6 +87,9 @@ pub fn kill(pid: Pid) -> Nil
 @external(erlang, "prague_test_ffi", "atoms")
 pub fn atoms() -> Int
 
+@external(erlang, "erlang", "external_size")
+pub fn size(done: fn() -> Nil) -> Int
+
 @external(erlang, "prague_test_ffi", "named")
 fn find_named(name: process.Name(message), suffix: String) -> Result(Pid, Nil)
 
@@ -249,6 +252,7 @@ pub type Inbox {
   Inbox(
     name: process.Name(prague.Signal),
     messages: Subject(Message),
+    dones: Subject(fn() -> Nil),
     events: Subject(Event),
   )
 }
@@ -257,6 +261,7 @@ pub fn inbox() -> Inbox {
   Inbox(
     name: process.new_name("test_consumer"),
     messages: process.new_subject(),
+    dones: process.new_subject(),
     events: process.new_subject(),
   )
 }
@@ -355,12 +360,34 @@ pub fn body(message: Message) -> String {
 }
 
 pub fn messages(inbox: Inbox, count: Int) -> List(Message) {
+  take(inbox.messages, count)
+}
+
+pub fn dones(inbox: Inbox, count: Int) -> List(fn() -> Nil) {
+  take(inbox.dones, count)
+}
+
+fn take(subject: Subject(a), count: Int) -> List(a) {
   case count {
     0 -> []
     more ->
-      case process.receive(inbox.messages, 20_000) {
-        Ok(message) -> [message, ..messages(inbox, more - 1)]
+      case process.receive(subject, 20_000) {
+        Ok(one) -> [one, ..take(subject, more - 1)]
         Error(Nil) -> []
+      }
+  }
+}
+
+pub fn finish(inbox: Inbox, count: Int) -> Int {
+  case count {
+    0 -> 0
+    more ->
+      case process.receive(inbox.dones, 20_000) {
+        Ok(done) -> {
+          done()
+          1 + finish(inbox, more - 1)
+        }
+        Error(Nil) -> 0
       }
   }
 }
@@ -393,24 +420,6 @@ fn gather(
   case process.receive(inbox.messages, int.max(until - now_ms(), 0)) {
     Ok(message) -> gather(inbox, enough, until, [message, ..so_far])
     Error(Nil) -> list.reverse(so_far)
-  }
-}
-
-pub fn until_done(
-  inbox: Inbox,
-  count: Int,
-  done: fn(Message) -> Nil,
-) -> List(Message) {
-  case count {
-    0 -> []
-    more ->
-      case process.receive(inbox.messages, 20_000) {
-        Ok(message) -> {
-          done(message)
-          [message, ..until_done(inbox, more - 1, done)]
-        }
-        Error(Nil) -> []
-      }
   }
 }
 

@@ -140,8 +140,9 @@ fn patient(
   topic: String,
 ) -> prague.Consumer {
   broker.handling(broker, inbox, group, [topic], fn(message) {
+    use done <- prague.Later
     process.send(inbox.messages, message)
-    prague.Later
+    process.send(inbox.dones, done)
   })
 }
 
@@ -153,15 +154,15 @@ pub fn the_place_moves_only_past_what_is_done_test() {
   let inbox = broker.inbox()
   let consumer = patient(broker, inbox, group, topic)
   let root = broker.start(consumer)
-  let assert [zero, one, two, three] = broker.messages(inbox, 4)
-  prague.done(inbox.name, two)
-  prague.done(inbox.name, one)
+  let assert [zero, one, two, three] = broker.dones(inbox, 4)
+  two()
+  one()
   process.sleep(2500)
   assert broker.places(broker, group, topic, []) == []
-  prague.done(inbox.name, zero)
+  zero()
   assert broker.places(broker, group, topic, [#(0, 3)]) == [#(0, 3)]
-  prague.done(inbox.name, zero)
-  prague.done(inbox.name, three)
+  zero()
+  three()
   assert broker.places(broker, group, topic, [#(0, 4)]) == [#(0, 4)]
   assert broker.stop_tree(root) == "shutdown"
 }
@@ -174,15 +175,15 @@ pub fn what_is_not_done_comes_again_test() {
   let first = broker.inbox()
   let consumer = patient(broker, first, group, topic)
   let root = broker.start(consumer)
-  let assert [zero, one, two, three] = broker.messages(first, 4)
-  prague.done(first.name, zero)
-  prague.done(first.name, two)
+  let assert [zero, one, two, three] = broker.dones(first, 4)
+  zero()
+  two()
   assert prague.stop(first.name) == prague.Left(unfinished: 2)
   assert broker.next(first, "Released") == prague.Released(unfinished: 2)
-  prague.done(first.name, one)
-  prague.done(first.name, three)
+  one()
+  three()
   assert broker.stop_tree(root) == "shutdown"
-  prague.done(first.name, three)
+  three()
   assert broker.places(broker, group, topic, [#(0, 1)]) == [#(0, 1)]
 
   let second = broker.inbox()
@@ -200,11 +201,11 @@ pub fn stopping_waits_for_what_is_in_hand_test() {
   let inbox = broker.inbox()
   let consumer = patient(broker, inbox, group, topic)
   let root = broker.start(consumer)
-  let read = broker.messages(inbox, 6)
-  assert list.length(read) == 6
+  assert list.length(broker.messages(inbox, 6)) == 6
+  let dones = broker.dones(inbox, 6)
   process.spawn(fn() {
     process.sleep(700)
-    list.each(read, prague.done(inbox.name, _))
+    list.each(dones, fn(done) { done() })
   })
   assert prague.stop(inbox.name) == prague.Left(unfinished: 0)
   assert broker.places(broker, group, topic, [#(0, 3), #(1, 3)])
@@ -223,12 +224,13 @@ pub fn messages_in_a_handler_that_hangs_come_again_test() {
   let inbox = broker.inbox()
   let consumer =
     broker.handling(broker, inbox, group, [topic], fn(message) {
+      use done <- prague.Later
       process.send(inbox.messages, message)
+      process.send(inbox.dones, done)
       case message.offset == 3 {
         True -> process.sleep_forever()
         False -> Nil
       }
-      prague.Later
     })
   let root = broker.start(consumer)
   assert list.length(broker.messages(inbox, 4)) == 4
@@ -251,7 +253,7 @@ pub fn losing_the_group_is_news_test() {
     == prague.Disconnected(prague.Lost("killed"), retry_in_ms: 100)
   let again = broker.messages(inbox, 4)
   assert list.map(again, broker.body) == numbered("a", 4)
-  list.each(again, prague.done(inbox.name, _))
+  assert broker.finish(inbox, 8) == 8
   assert broker.stop_tree(root) == "shutdown"
 }
 
@@ -263,11 +265,11 @@ pub fn a_supervisor_that_stops_leaves_the_group_test() {
   let inbox = broker.inbox()
   let consumer = patient(broker, inbox, group, topic)
   let root = broker.start(consumer)
-  let read = broker.messages(inbox, 3)
+  let dones = broker.dones(inbox, 3)
   assert broker.members(broker, group) == 1
   process.spawn(fn() {
     process.sleep(500)
-    list.each(read, prague.done(inbox.name, _))
+    list.each(dones, fn(done) { done() })
   })
   assert broker.stop_tree(root) == "shutdown"
   assert broker.members(broker, group) == 0
@@ -315,6 +317,29 @@ pub fn a_handler_that_crashes_is_handed_the_message_again_test() {
   assert broker.stop_tree(root) == "shutdown"
 }
 
+pub fn a_handler_that_crashes_once_it_is_done_is_handed_the_message_again_test() {
+  use broker <- broker.with_broker
+  let topic = broker.topic(broker, 1)
+  let group = broker.group(broker)
+  assert broker.write(broker, topic, 0, numbered("a", 3)) == 0
+  let inbox = broker.inbox()
+  let tries = broker.counter()
+  let consumer =
+    broker.handling(broker, inbox, group, [topic], fn(message) {
+      use done <- prague.Later
+      process.send(inbox.messages, message)
+      done()
+      case message.offset == 1 && broker.count(tries) == 1 {
+        True -> panic as "on purpose"
+        False -> Nil
+      }
+    })
+  let root = broker.start(consumer)
+  assert broker.bodies(inbox, 4) == ["a0", "a1", "a1", "a2"]
+  assert broker.places(broker, group, topic, [#(0, 3)]) == [#(0, 3)]
+  assert broker.stop_tree(root) == "shutdown"
+}
+
 pub fn reading_waits_for_the_handler_test() {
   use broker <- broker.with_broker
   let large = string.repeat("x", 300_000)
@@ -335,12 +360,13 @@ fn reading_waits(broker: Broker, write: fn(String) -> Int) -> Nil {
     patient(broker, inbox, group, topic)
     |> prague.backlog(bytes: 500_000)
   let root = broker.start(consumer)
-  let two = broker.messages(inbox, 2)
-  assert list.length(two) == 2
+  assert list.length(broker.messages(inbox, 2)) == 2
   assert broker.nothing_more(inbox, 1500)
-  list.each(two, prague.done(inbox.name, _))
-  let rest = broker.until_done(inbox, 12, prague.done(inbox.name, _))
-  assert list.length(rest) == 12
+  let assert [one, two] = broker.dones(inbox, 2)
+  assert broker.size(one) < 1000
+  one()
+  two()
+  assert broker.finish(inbox, 12) == 12
   assert broker.places(broker, group, topic, [#(0, 14)]) == [#(0, 14)]
   assert broker.stop_tree(root) == "shutdown"
 }
@@ -466,9 +492,9 @@ pub fn messages_that_are_not_kept_are_skipped_test() {
   let first = broker.inbox()
   let consumer = patient(broker, first, group, topic)
   let root = broker.start(consumer)
-  let assert [zero, ..rest] = broker.messages(first, 6)
+  let assert [zero, ..rest] = broker.dones(first, 6)
   assert list.length(rest) == 5
-  prague.done(first.name, zero)
+  zero()
   assert broker.places(broker, group, topic, [#(0, 1)]) == [#(0, 1)]
   assert prague.stop(first.name) == prague.Left(unfinished: 5)
   assert broker.stop_tree(root) == "shutdown"
@@ -577,11 +603,11 @@ pub fn sharing_out_again_waits_for_what_is_in_hand_test() {
   let one = broker.inbox()
   let first = patient(broker, one, group, topic)
   let first_root = broker.start(first)
-  let read = broker.messages(one, 6)
+  assert list.length(broker.messages(one, 6)) == 6
   let two = broker.inbox()
   let second_root = broker.start(broker.consumer(broker, two, group, [topic]))
   assert reads_no_more(one.name, 500)
-  list.each(read, prague.done(one.name, _))
+  assert broker.finish(one, 6) == 6
   assert broker.next(one, "Released") == prague.Released(unfinished: 0)
   let assert prague.Assigned([partition]) = broker.next(two, "Assigned")
   assert partition.from == Some(3)

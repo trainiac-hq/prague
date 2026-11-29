@@ -122,15 +122,8 @@ pub type Message {
 
 pub type Next {
   Done
-  Later
+  Later(with_done: fn(fn() -> Nil) -> Nil)
 }
-
-pub fn done(name: Name(Signal), message: Message) -> Nil {
-  tell(name, Finished(message.topic, message.partition, message.offset))
-}
-
-@external(erlang, "prague_ffi", "tell")
-fn tell(name: Name(signal), signal: signal) -> Nil
 
 pub type Event {
   Connected
@@ -199,6 +192,9 @@ pub fn stop(name: Name(Signal)) -> Stopped {
     }
   }
 }
+
+@external(erlang, "prague_ffi", "tell")
+fn tell(name: Name(signal), signal: signal) -> Nil
 
 type Connection
 
@@ -486,7 +482,6 @@ pub opaque type Signal {
   Join
   Ready
   CoordinatorSaid(coordinator: Pid, word: Word)
-  Finished(topic: String, partition: Int, offset: Int)
   MovedOn(topic: String, partition: Int, offset: Int)
   Settled(topic: String, partition: Int)
   Overdue(wait: Reference)
@@ -553,13 +548,6 @@ fn handle(membership: Membership, signal: Signal) -> Membership {
           settle(membership, askers: [from], then: [])
         }
       }
-    }
-    Finished(topic:, partition:, offset:) -> {
-      case dict.get(membership.readers, #(topic, partition)) {
-        Ok(reader) -> process.send(reader.subject, IsDone(offset))
-        Error(Nil) -> Nil
-      }
-      membership
     }
     MovedOn(topic:, partition:, offset:) -> {
       let ours = dict.has_key(membership.readers, #(topic, partition))
@@ -990,24 +978,30 @@ fn hand_over(reading: Reading, message: Message) -> Reading {
   use <- bool.guard(handed, reading)
   let with_it = ledger.hand_over(reading.ledger, message.offset, size(message))
   put_in_hand(reading.in_hand, dict.size(with_it.unfinished))
-  case exception.rescue(fn() { reading.consumer.on_message(message) }) {
+  case exception.rescue(fn() { handle_message(reading, message) }) {
     Error(exception) ->
       Reading(..reading, next: Some(message.offset))
       |> interrupted(HandlerCrashed(exception))
-    Ok(next) -> {
-      let reading =
-        Reading(
-          ..reading,
-          next: Some(message.offset + 1),
-          ledger: with_it,
-          retry_ms: reading.consumer.retry_first_ms,
-        )
-      case next {
-        Done -> is_done(reading, message.offset)
-        Later -> reading
-      }
-    }
+    Ok(Nil) ->
+      Reading(
+        ..reading,
+        next: Some(message.offset + 1),
+        ledger: with_it,
+        retry_ms: reading.consumer.retry_first_ms,
+      )
   }
+}
+
+fn handle_message(reading: Reading, message: Message) -> Nil {
+  let done = done(reading.self, message.offset)
+  case reading.consumer.on_message(message) {
+    Done -> done()
+    Later(with_done:) -> with_done(done)
+  }
+}
+
+fn done(self: Subject(ReaderSignal), offset: Int) -> fn() -> Nil {
+  fn() { process.send(self, IsDone(offset)) }
 }
 
 fn is_done(reading: Reading, offset: Int) -> Reading {
