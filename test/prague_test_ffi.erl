@@ -1,5 +1,5 @@
 -module(prague_test_ffi).
--export([create_topic/4, allow/4, delete_records/4, produce/5, committed/2]).
+-export([create_topic/4, allow/4, delete_records/4, produce/5, committed/2, members/2]).
 -export([named/2, coordinator_of/1, readers_of/1, fetcher_of/1, connections_below/1]).
 -export([kill/1, stop_tree/1, atoms/0, system_time_ms/0]).
 -export([await_up/1, with_zstd/1, compress/1, decompress/1]).
@@ -126,6 +126,13 @@ committed(Port, Group) ->
         {error, _} ->
             []
     end.
+
+members(Port, Group) ->
+    as_admin(Port, fun(C) ->
+        [Described] = kpro:find(groups, ask(C, kpro:make_request(describe_groups, 0, [{groups, [Group]}]))),
+        no_error = kpro:find(error_code, Described),
+        length(kpro:find(members, Described))
+    end).
 
 fetched(Sends, Again) ->
     Server = spawn_link(fun() -> serve(Sends) end),

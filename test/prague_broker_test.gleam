@@ -263,19 +263,19 @@ pub fn a_supervisor_that_stops_leaves_the_group_test() {
   let consumer = patient(broker, inbox, group, topic)
   let root = broker.start(consumer)
   let read = broker.messages(inbox, 3)
+  assert broker.members(broker, group) == 1
   process.spawn(fn() {
     process.sleep(500)
     list.each(read, prague.done(inbox.name, _))
   })
   assert broker.stop_tree(root) == "shutdown"
+  assert broker.members(broker, group) == 0
   assert broker.next(inbox, "Released") == prague.Released(unfinished: 0)
   assert broker.places(broker, group, topic, [#(0, 3)]) == [#(0, 3)]
   let next = broker.inbox()
-  let before = broker.now_ms()
   let root = broker.start(broker.consumer(broker, next, group, [topic]))
   assert broker.next(next, "Assigned")
     == prague.Assigned([Partition(topic, 0, Some(3))])
-  assert broker.now_ms() - before < 3000
   assert broker.stop_tree(root) == "shutdown"
 }
 

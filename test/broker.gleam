@@ -72,6 +72,9 @@ fn produce_on(
 @external(erlang, "prague_test_ffi", "committed")
 fn committed_on(port: Int, group: String) -> List(#(String, Int, Int))
 
+@external(erlang, "prague_test_ffi", "members")
+fn members_on(port: Int, group: String) -> Int
+
 @external(erlang, "prague_test_ffi", "system_time_ms")
 pub fn now_ms() -> Int
 
@@ -236,6 +239,10 @@ fn places_by(
       places_by(broker, group, topic, wanted, until)
     }
   }
+}
+
+pub fn members(broker: Broker, group: String) -> Int {
+  members_on(broker.port, group)
 }
 
 pub type Inbox {
